@@ -1,0 +1,8 @@
+Flask>=3.0
+python-dotenv>=1.0
+msal>=1.24            # connexion Microsoft dans l'onglet de l'application (1.37 testé)
+requests>=2.31
+deltalake>=1.6        # lecture/écriture de la table Simulation dans OneLake (1.6.6 testé)
+pyarrow>=15           # to_pyarrow_table() / to_pylist()
+tzdata                # fuseaux horaires (CREDATE en UTC) sous Windows
+gunicorn

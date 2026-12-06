@@ -1,0 +1,148 @@
+# CapaSim — Capacity Simulation (MES · Pharma)
+
+Web interface for launching and reviewing capacity-planning simulations that run in **Microsoft Fabric**. A small Flask backend talks to Fabric and OneLake; the front end is a single HTML page with no build step.
+
+## What it does
+
+- Lists simulation scenarios stored in the `Simulation` Delta table of the Planning lakehouse (newest first), grouped by cycle.
+- Creates a new simulation by sending its parameters to a Fabric notebook and polling the job until it finishes.
+- Tracks scenario status: **Lancé** → **En cours** → **Validé** → **Archivé** (persisted back to the Delta table).
+- Downloads each simulation's Excel result file from OneLake.
+- Supports three capacity modes: **Finie**, **Infinie**, **Matière**.
+- Light and dark themes in the Sothema colors.
+
+## Project structure
+
+```
+.
+├── app.py                 # Flask backend (Fabric / OneLake access)
+├── templates/
+│   └── index.html         # Front end page (markup only)
+├── static/
+│   ├── app.css            # Styles and light/dark theme colors
+│   └── app.js             # Front end logic
+├── tests/                 # pytest suite + tests/js (node --test), offline, Fabric stubbed
+├── requirements-dev.txt   # requirements.txt + pytest, pytest-cov
+├── pytest.ini
+├── .env                   # Configuration (not committed)
+└── README.md
+```
+
+## Requirements
+
+- Python 3.10+
+- Access to the Microsoft Fabric workspace, notebook and lakehouse
+- A browser; the Microsoft sign-in happens in the app's own tab
+
+Python packages:
+
+```bash
+pip install -r requirements.txt
+```
+
+## Configuration
+
+Create a `.env` file next to `app.py`:
+
+```env
+FLASK_SECRET_KEY=change-me
+FLASK_PORT=5000
+
+FABRIC_TENANT_ID=<tenant id>
+FABRIC_WORKSPACE_ID=<workspace id>
+FABRIC_NOTEBOOK_ID=<simulation notebook id>
+FABRIC_LAKEHOUSE_ID=<Planning_Lakehouse id>
+
+# Optional: path of the Simulation table inside the lakehouse.
+# If empty, the app tries "Tables/Simulation" then "Tables/dbo/Simulation".
+FABRIC_SIMULATION_TABLE_PATH=
+
+# Optional: address of the app, also given to Microsoft as the sign-in return address.
+# Default: http://localhost:<FLASK_PORT>. Keep it on "localhost": the sign-in app accepts that address.
+APP_URL=
+
+# Optional: Entra ID app (public client) used for the sign-in. Default: the Azure CLI public client,
+# the same one azure-identity used. Set your own if your tenant blocks it; its redirect URI must be APP_URL.
+AZURE_CLIENT_ID=
+
+# Optional: seconds the scenario list is cached (default 45). It is also cleared after
+# every status change, delete, launch and finished job made through the app.
+SIMULATIONS_CACHE_TTL=45
+```
+
+## Run
+
+```bash
+python app.py
+```
+
+Then open <http://localhost:5000>. If nobody is signed in, the same tab goes to the Microsoft sign-in page and comes back to CapaSim once you are signed in. No other window opens. Opening `http://127.0.0.1:5000` redirects to `localhost`, the address Microsoft returns to.
+
+The sign-in is kept in the server's memory and renewed silently, so it lasts until the server restarts. If it expires while the page is open, the next action reloads the tab through the sign-in. If Microsoft refuses the sign-in, the page shows the reason and a **Réessayer** link.
+
+## Tests
+
+Backend (Python):
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+python -m pytest --cov=app --cov-report=term-missing   # with a coverage report
+```
+
+Front end (needs Node.js 18 or later, no npm packages):
+
+```bash
+node --test tests/js/
+```
+
+Both run offline in about a second. They replace Microsoft sign-in, the Fabric API, OneLake and the Delta tables with fakes, and never read `.env`; a Python test that tries a real network call fails.
+
+- `tests/test_validation.py`: date checks, notebook parameters, conversion of `Simulation` rows for the interface;
+- `tests/test_signin.py`: the in-tab Microsoft sign-in (redirects, return from Microsoft, errors, 401 on the API);
+- `tests/test_api.py`: every route (list and cache, status, launch, job status, Excel, delete, connection test);
+- `tests/test_errors.py`: Fabric / OneLake failing mid-request;
+- `tests/test_onelake.py`: OneLake folder listing, case-insensitive table lookup, row deletion and its check, opening the `Simulation` table;
+- `tests/js/app.test.mjs`: `static/app.js` loaded in a fake browser (`tests/js/harness.mjs`): start-up, form date checks, parameters sent to Fabric, launch, run tracking and resume after reload, status changes, delete.
+
+Backend coverage is 98%. The lines not run are the fallback for old `deltalake` versions, the `python app.py` entry point, and the "signed out mid-request" line in the routes other than `/api/test-fabric`.
+
+## API
+
+| Method | Route | Purpose |
+|---|---|---|
+| GET | `/` | Serves the interface (sends the tab to the sign-in first if needed; also receives Microsoft's return) |
+| GET | `/auth/login` | Starts the Microsoft sign-in in the current tab |
+| GET | `/api/simulations` | Lists scenarios from the `Simulation` table |
+| POST | `/api/simulations/<sim_id>/status` | Updates a scenario's status (`brouillon`, `encours`, `valide`, `archive`) |
+| DELETE | `/api/simulations/<sim_id>` | Deletes a scenario from every result table, its Excel file, then its `Simulation` row (refused while a job runs) |
+| GET | `/api/today` | Today's date from the server clock (`APP_TIMEZONE`, default UTC) |
+| GET | `/api/simulations/excel-files` | IDs of simulations that have an Excel file |
+| GET | `/api/simulations/<sim_id>/excel` | Downloads `simulation_<ID>.xlsx` from OneLake |
+| POST | `/api/run-simulation` | Starts the Fabric notebook with the simulation parameters |
+| GET | `/api/job-status/<job_id>` | Status of a running notebook job |
+| GET | `/api/test-fabric` | Checks the connection to the Fabric workspace |
+
+Simulation IDs must match `SIM<number>`. Excel files are read from `Files/simulation_excel/` in the lakehouse.
+
+## Simulation parameters
+
+`/api/run-simulation` expects all of these keys in the JSON body, and returns `400` if one is missing:
+
+`CAPACITE_MODE`, `MODE_PLANIF`, `SIM_DESC`, `SIM_USER`, `SIM_DIVISIONS`, `SIM_LAUNCH_DATE`, `SIM_ARRETS_JSON`, `VERIF_STOCK`, `VERIF_ECART_OPS`, `VERIF_FENETRE`, `HORIZON_MP_CRITIQUE_JOURS`, `HORIZON_H_DAYS`, `ADVANCE_RETREAT_DAYS`, `MAX_GAP_BETWEEN_OPS_HOURS`, `HORIZON_DEB`, `HORIZON_FIN`, `LOG_LEVEL`, `LOG_FILTER`
+
+The four `*_DAYS` / `*_HOURS` values must be whole numbers (a number or a text like `"30"`) and are sent to the notebook as numbers; anything else returns `400` naming the parameter. Everything else is sent as text.
+
+## Theming
+
+- The theme toggle (sun/moon button in the header) switches between light and dark. The choice is saved in the browser (`localStorage`, key `capasim-theme`); on first visit it follows the operating system setting.
+- All colors are CSS variables at the top of `static/app.css`: `:root` holds the light theme and `:root[data-theme="dark"]` the dark one. To change the palette, edit those two blocks.
+- Brand colors: navy `#243C7C`, cyan `#0E9AD7`, red `#E4202B`.
+- Badge colors for capacity modes are set in `capMeta()` in `static/app.js`: Finie = red, Infinie = cyan, Matière = green.
+
+## Notes
+
+- The job being followed is saved in the browser tab (`sessionStorage`, key `capasim-run`): reloading the page picks the progress back up. The server keeps no job state: `/api/job-status` asks Fabric directly by job ID, so tracking also survives a server restart.
+- A scenario written outside the app (another machine, a manual run in Fabric) shows up in the list once the cache expires (`SIMULATIONS_CACHE_TTL`).
+- The server binds to `127.0.0.1` only and runs with `debug=False`. It is meant for local or internal use, not for direct exposure to the internet.
+- The Delta table is opened directly in OneLake; column names are read case-insensitively.

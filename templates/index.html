@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<script>(function(){try{var t=localStorage.getItem("capasim-theme");if(t!=="light"&&t!=="dark")t=(window.matchMedia&&matchMedia("(prefers-color-scheme: dark)").matches)?"dark":"light";document.documentElement.setAttribute("data-theme",t);}catch(e){document.documentElement.setAttribute("data-theme","light");}})();</script>
+<title>CapaSim — Simulation de capacité (MES · Pharma)</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}" />
+</head>
+<body>
+<header>
+  <div class="wrap hd">
+    <div class="logo">
+      <div>
+        <div class="title">CapaSim <span class="tag">MES · Pharma</span></div>
+        <div class="sub">Simulation de capacité — salle de contrôle</div>
+      </div>
+    </div>
+    <div class="hd-end">
+      <div class="hd-right">
+        <span><span class="dot"></span> Moteur en ligne</span>
+        <span id="scount"></span>
+      </div>
+      <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Changer de thème" title="Changer de thème">
+        <svg class="i-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+        <svg class="i-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+<main id="app"></main>
+<div id="toast" class="toast"></div>
+<div id="modal-root"></div>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
