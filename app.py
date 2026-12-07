@@ -1,4 +1,4 @@
-from flask import Flask, render_template, jsonify, request, Response, stream_with_context, redirect
+from flask import Flask, render_template, jsonify, request, Response, stream_with_context, redirect, session
 from dotenv import load_dotenv
 import msal
 import requests
@@ -9,13 +9,19 @@ import time
 import threading
 import html
 import secrets
-from datetime import date, datetime, timezone
-from urllib.parse import urlparse
+from datetime import date, datetime, timedelta, timezone
+from urllib.parse import urlparse, urlencode
+
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 load_dotenv()
 
 app = Flask(__name__)
-app.secret_key = os.getenv("FLASK_SECRET_KEY")
+# Clé qui signe le cookie de session. En production (Azure) elle DOIT être définie et identique pour tous les
+# processus ; sans elle, une clé aléatoire est tirée à chaque démarrage (les utilisateurs doivent se reconnecter).
+app.secret_key = os.getenv("FLASK_SECRET_KEY") or secrets.token_hex(32)
+if not os.getenv("FLASK_SECRET_KEY"):
+    app.logger.warning("FLASK_SECRET_KEY absent : clé de session aléatoire (valable jusqu'au redémarrage).")
 
 # Microsoft Fabric configuration
 TENANT_ID = os.getenv("FABRIC_TENANT_ID")
@@ -34,10 +40,13 @@ STORAGE_SCOPE = "https://storage.azure.com/.default"
 CLIENT_ID = os.getenv("AZURE_CLIENT_ID") or "04b07795-8ddb-461a-bbee-02f9e1bf7b46"
 AUTHORITY = f"https://login.microsoftonline.com/{TENANT_ID or 'organizations'}"
 SIGN_IN_FLOW_TTL_S = 15 * 60          # une connexion commencée doit aboutir dans ce délai
+SESSION_LIFETIME_S = int(os.getenv("SESSION_LIFETIME_HOURS", "8")) * 3600   # durée d'une session utilisateur
 
-_msal_app = None
-_msal_lock = threading.Lock()
-_pending_sign_ins = {}                # state -> (flow MSAL, heure de début)
+# Une application MSAL (donc un cache de jetons) PAR utilisateur, retrouvée grâce à l'identifiant de session
+# placé dans le cookie signé. Les jetons ne quittent jamais la mémoire du serveur.
+_user_clients = {}                    # sid -> [application MSAL, dernier usage (monotonic)]
+_user_clients_lock = threading.Lock()
+_pending_sign_ins = {}                # state -> (flow MSAL, heure de début, sid de la session qui s'est connectée)
 _pending_lock = threading.Lock()
 JOB_ID_RE = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 _simulation_table_path = None  # chemin résolu une fois trouvé
@@ -53,9 +62,11 @@ UI_TO_STATUT = {v: k for k, v in STATUT_TO_UI.items()}
 
 
 # --- Connexion Microsoft, dans l'onglet de l'application ------------------------------------------
-# L'onglet part sur la page de connexion Microsoft (/auth/login), puis Microsoft le renvoie sur l'accueil
-# avec un code, échangé ici contre les jetons. Aucune autre fenêtre ne s'ouvre. Comme avant, la connexion
-# vaut pour tout le serveur (un seul compte) et est gardée en mémoire jusqu'à son redémarrage.
+# L'onglet part sur la page de connexion Microsoft (/auth/login), puis Microsoft le renvoie sur l'application
+# avec un code (/auth/callback, ou l'accueil en local avec l'application publique Azure CLI), échangé ici contre
+# les jetons. Aucune autre fenêtre ne s'ouvre.
+# Chaque utilisateur a sa propre session : un cookie signé (HttpOnly, SameSite=Lax, Secure en https) porte un
+# identifiant aléatoire, et les jetons de cet utilisateur sont gardés en mémoire côté serveur sous cet identifiant.
 
 class SignInRequired(Exception):
     def __init__(self):
@@ -63,28 +74,102 @@ class SignInRequired(Exception):
 
 
 def app_url():
-    """Adresse de l'interface, sans « / » final. C'est aussi l'adresse de retour donnée à Microsoft :
-    elle doit être en http://localhost:<port> (adresse acceptée pour l'application publique utilisée)."""
+    """Adresse de l'interface, sans « / » final. C'est aussi la base de l'adresse de retour donnée à Microsoft.
+    En local avec l'application publique par défaut : http://localhost:<port>. Sur Azure : l'adresse https de l'application."""
     return (os.getenv("APP_URL") or f"http://localhost:{int(os.getenv('FLASK_PORT', 5000))}").rstrip("/")
 
 
-def msal_app():
-    global _msal_app
-    with _msal_lock:
-        if _msal_app is None:
-            _msal_app = msal.PublicClientApplication(CLIENT_ID, authority=AUTHORITY)
-        return _msal_app
+def redirect_uri():
+    """Adresse de retour de Microsoft, qui doit être déclarée telle quelle dans l'inscription Entra ID.
+    - AZURE_CLIENT_ID défini (application propre, cas d'Azure) : <APP_URL>/auth/callback ;
+    - sinon (application publique Azure CLI, local) : <APP_URL>, la seule adresse que cette application accepte."""
+    return app_url() + ("/auth/callback" if os.getenv("AZURE_CLIENT_ID") else "")
+
+
+def apply_proxy_fix(flask_app, hops):
+    """Derrière le proxy d'Azure (App Service, Front Door...), fait lire à Flask le schéma (https), l'hôte et l'IP
+    d'origine dans les en-têtes X-Forwarded-*. Sans cela, les adresses générées seraient en http et le cookie Secure
+    ne serait jamais envoyé. `hops` = nombre de proxys de confiance devant l'application (0 = aucun)."""
+    if hops > 0:
+        flask_app.wsgi_app = ProxyFix(flask_app.wsgi_app, x_for=hops, x_proto=hops, x_host=hops)
+    return flask_app
+
+
+def configure_session_cookies(flask_app):
+    """Cookie de session : inaccessible au JavaScript, envoyé seulement en https si l'application est en https.
+    SameSite=Lax (et non Strict) : le cookie doit être renvoyé quand Microsoft redirige le navigateur vers /auth/callback."""
+    flask_app.config.update(
+        SESSION_COOKIE_NAME="capasim_session",
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=app_url().startswith("https://"),
+        PERMANENT_SESSION_LIFETIME=timedelta(seconds=SESSION_LIFETIME_S),
+    )
+    return flask_app
+
+
+# Azure App Service renseigne WEBSITE_SITE_NAME : on y active ProxyFix (1 proxy) sans configuration.
+# PROXY_HOPS permet de le forcer (ou de mettre 0 pour le couper).
+apply_proxy_fix(app, int(os.getenv("PROXY_HOPS") or (1 if os.getenv("WEBSITE_SITE_NAME") else 0)))
+configure_session_cookies(app)
+
+
+def build_msal_client():
+    """Nouvelle application MSAL, avec son propre cache de jetons (en mémoire).
+    Avec AZURE_CLIENT_SECRET : application confidentielle (inscription « Web » dans Entra ID, cas d'Azure) ;
+    sans : application publique, comme avant."""
+    secret = os.getenv("AZURE_CLIENT_SECRET")
+    if secret:
+        return msal.ConfidentialClientApplication(CLIENT_ID, client_credential=secret, authority=AUTHORITY)
+    return msal.PublicClientApplication(CLIENT_ID, authority=AUTHORITY)
+
+
+def session_id(create=False):
+    """Identifiant de la session de l'utilisateur courant (None s'il n'en a pas, sauf create=True)."""
+    sid = session.get("sid")
+    if not sid and create:
+        sid = secrets.token_urlsafe(24)
+        session["sid"] = sid
+    if sid:
+        session.permanent = True
+    return sid
+
+
+def _prune_user_clients(now):
+    for sid in [k for k, (_, used) in _user_clients.items() if now - used > SESSION_LIFETIME_S]:
+        del _user_clients[sid]
+
+
+def user_client(create=False):
+    """Application MSAL de l'utilisateur courant, ou None s'il n'a jamais commencé de connexion
+    (sauf create=True : on la crée, au moment où il se connecte)."""
+    sid = session_id(create)
+    if not sid:
+        return None
+    now = time.monotonic()
+    with _user_clients_lock:
+        _prune_user_clients(now)
+        entry = _user_clients.get(sid)
+        if entry is None:
+            if not create:
+                return None
+            # Créée sous le verrou : une seule application par session même si la connexion est lancée deux fois
+            # en même temps. MSAL contacte Microsoft à la création, ce qui ne bloque les autres que le temps d'une connexion.
+            entry = _user_clients[sid] = [build_msal_client(), now]
+        entry[1] = now
+        return entry[0]
 
 
 def get_token(scope):
-    """Jeton d'accès pour `scope`, pris dans le cache ou renouvelé sans intervention.
-    Lève SignInRequired si personne n'est connecté (ou si la connexion a expiré)."""
-    client = msal_app()
-    accounts = client.get_accounts()
-    if accounts:
-        result = client.acquire_token_silent([scope], account=accounts[0])
-        if result and "access_token" in result:
-            return result["access_token"]
+    """Jeton d'accès de l'utilisateur courant pour `scope`, pris dans son cache ou renouvelé sans intervention.
+    Lève SignInRequired s'il n'est pas connecté (ou si sa connexion a expiré)."""
+    client = user_client()
+    if client is not None:
+        accounts = client.get_accounts()
+        if accounts:
+            result = client.acquire_token_silent([scope], account=accounts[0])
+            if result and "access_token" in result:
+                return result["access_token"]
     raise SignInRequired()
 
 
@@ -97,7 +182,7 @@ def is_signed_in():
 
 
 def _prune_sign_ins(now):
-    for state in [s for s, (_, at) in _pending_sign_ins.items() if now - at > SIGN_IN_FLOW_TTL_S]:
+    for state in [s for s, (_, at, _sid) in _pending_sign_ins.items() if now - at > SIGN_IN_FLOW_TTL_S]:
         del _pending_sign_ins[state]
 
 
@@ -112,37 +197,69 @@ def sign_in_error_page(reason):
 @app.route("/auth/login")
 def sign_in():
     """Envoie l'onglet sur la page de connexion Microsoft."""
-    flow = msal_app().initiate_auth_code_flow([FABRIC_SCOPE], redirect_uri=app_url(),
-                                              state=secrets.token_urlsafe(24))
+    client = user_client(create=True)
+    flow = client.initiate_auth_code_flow([FABRIC_SCOPE], redirect_uri=redirect_uri(),
+                                          state=secrets.token_urlsafe(24))
     now = time.monotonic()
     with _pending_lock:
         _prune_sign_ins(now)
-        _pending_sign_ins[flow["state"]] = (flow, now)
+        _pending_sign_ins[flow["state"]] = (flow, now, session_id())
     return redirect(flow["auth_uri"])
 
 
+def _rotate_session_id():
+    """Nouvel identifiant de session une fois connecté (contre la fixation de session) ; les jetons le suivent."""
+    old, new = session.get("sid"), secrets.token_urlsafe(24)
+    with _user_clients_lock:
+        if old in _user_clients:
+            _user_clients[new] = _user_clients.pop(old)
+    session["sid"] = new
+
+
 def finish_sign_in():
-    """Retour de Microsoft sur l'accueil (?code=...&state=... ou ?error=...)."""
+    """Retour de Microsoft (?code=...&state=... ou ?error=...)."""
     with _pending_lock:
         _prune_sign_ins(time.monotonic())
         pending = _pending_sign_ins.pop(request.args.get("state"), None)
-    if pending is None:
-        return redirect("/")                 # retour inconnu ou trop ancien : on recommence proprement
+    # Retour inconnu, trop ancien, ou venant d'une autre session que celle qui a commencé la connexion : on recommence proprement
+    if pending is None or pending[2] != session.get("sid"):
+        return redirect("/")
 
     if "error" in request.args:
         return sign_in_error_page(request.args.get("error_description") or request.args["error"])
+    client = user_client()
+    if client is None:
+        return redirect("/")
     try:
-        result = msal_app().acquire_token_by_auth_code_flow(pending[0], request.args.to_dict())
+        result = client.acquire_token_by_auth_code_flow(pending[0], request.args.to_dict())
     except ValueError as e:                  # réponse qui ne correspond pas à la connexion commencée
         return sign_in_error_page(e)
     if "access_token" not in result:
         return sign_in_error_page(result.get("error_description") or result.get("error") or "réponse inattendue")
+    _rotate_session_id()
     return redirect("/")                     # adresse propre, sans le code dans la barre d'adresse
+
+
+@app.route("/auth/callback")
+def auth_callback():
+    """Adresse de retour de Microsoft sur Azure (à déclarer dans l'inscription Entra ID)."""
+    if "state" in request.args and ("code" in request.args or "error" in request.args):
+        return finish_sign_in()
+    return redirect("/")
+
+
+@app.route("/auth/logout")
+def sign_out():
+    """Oublie la session et les jetons de cet utilisateur, puis termine aussi sa session Microsoft."""
+    with _user_clients_lock:
+        _user_clients.pop(session.get("sid"), None)
+    session.clear()
+    return redirect(f"{AUTHORITY}/oauth2/v2.0/logout?" + urlencode({"post_logout_redirect_uri": app_url() + "/"}))
 
 
 @app.before_request
 def require_sign_in():
-    """Les appels à l'API répondent 401 tant que personne n'est connecté : la page part alors se connecter."""
+    """Les appels à l'API répondent 401 tant que l'utilisateur n'est pas connecté : la page part alors se connecter."""
     if request.path.startswith("/api/") and request.path != "/api/today" and not is_signed_in():
         return jsonify({"success": False, "signin": True, "message": str(SignInRequired())}), 401
 
@@ -263,7 +380,7 @@ def server_today():
 # Vidé après chaque écriture de l'application (statut, suppression, lancement, job terminé) ; une
 # simulation écrite par ailleurs (autre poste, lancement manuel dans Fabric) apparaît au plus tard après le TTL.
 SIMULATIONS_CACHE_TTL_S = int(os.getenv("SIMULATIONS_CACHE_TTL", "45"))
-_sims_cache = {"data": None, "at": 0.0, "generation": 0}
+_sims_cache = {"data": None, "at": 0.0, "generation": 0, "owner": None}
 _sims_cache_lock = threading.Lock()
 
 
@@ -274,9 +391,12 @@ def invalidate_simulations_cache():
 
 
 def read_simulations():
-    """Scénarios (format interface), plus récents d'abord, depuis le cache s'il est encore frais."""
+    """Scénarios (format interface), plus récents d'abord, depuis le cache s'il est encore frais.
+    Le cache appartient à la session qui l'a rempli : un autre utilisateur relit la table avec SES droits."""
+    owner = session_id()
     with _sims_cache_lock:
-        if _sims_cache["data"] is not None and time.monotonic() - _sims_cache["at"] < SIMULATIONS_CACHE_TTL_S:
+        if (_sims_cache["data"] is not None and _sims_cache["owner"] == owner
+                and time.monotonic() - _sims_cache["at"] < SIMULATIONS_CACHE_TTL_S):
             return _sims_cache["data"]
         generation = _sims_cache["generation"]
 
@@ -287,7 +407,7 @@ def read_simulations():
     with _sims_cache_lock:
         # Une écriture a eu lieu pendant la lecture : ce résultat est peut-être déjà périmé, on ne le garde pas
         if _sims_cache["generation"] == generation:
-            _sims_cache.update(data=data, at=time.monotonic())
+            _sims_cache.update(data=data, at=time.monotonic(), owner=owner)
     return data
 
 

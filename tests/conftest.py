@@ -22,20 +22,31 @@ sys.modules["dotenv"] = _dotenv
 class FakeMsal:
     """Stands in for msal.PublicClientApplication: no Microsoft page, predictable tokens.
     Class attributes hold the shared state (reset before each test)."""
-    signed_in = True
+    signed_in = True        # default for everybody; an instance also becomes signed in by finishing its own flow
     created = []            # (client_id, authority) of each app created
+    kinds = []              # "public" / "confidential" for each app created
+    instances = []          # every app created, in order
     silent_calls = []       # scopes asked silently
     flows = []              # flows started by initiate_auth_code_flow
 
+    kind = "public"
+
     def __init__(self, client_id, authority=None, **kwargs):
         FakeMsal.created.append((client_id, authority))
+        FakeMsal.kinds.append(self.kind)
+        FakeMsal.instances.append(self)
+        self.kwargs = kwargs
+        self.own_sign_in = False
+
+    def _is_in(self):
+        return FakeMsal.signed_in or self.own_sign_in
 
     def get_accounts(self):
-        return [{"username": "user@example.com"}] if FakeMsal.signed_in else []
+        return [{"username": "user@example.com"}] if self._is_in() else []
 
     def acquire_token_silent(self, scopes, account):
         FakeMsal.silent_calls.append(scopes[0])
-        return {"access_token": "token-for-" + scopes[0].split("/")[2]} if FakeMsal.signed_in else None
+        return {"access_token": "token-for-" + scopes[0].split("/")[2]} if self._is_in() else None
 
     def initiate_auth_code_flow(self, scopes, redirect_uri=None, state=None, **kwargs):
         flow = {"state": state, "redirect_uri": redirect_uri, "scope": scopes,
@@ -48,16 +59,26 @@ class FakeMsal:
             raise ValueError("state mismatch")
         if auth_response.get("code") == "expired-code":
             return {"error": "invalid_grant", "error_description": "AADSTS70008: the code has expired."}
-        FakeMsal.signed_in = True
+        self.own_sign_in = True
         return {"access_token": "token-for-api.fabric.microsoft.com"}
 
     @classmethod
     def reset(cls):
         cls.signed_in, cls.created, cls.silent_calls, cls.flows = True, [], [], []
+        cls.kinds, cls.instances = [], []
+
+
+class FakeConfidentialMsal(FakeMsal):
+    """Stands in for msal.ConfidentialClientApplication (same behaviour, plus the client secret)."""
+    kind = "confidential"
+
+    def __init__(self, client_id, client_credential=None, authority=None, **kwargs):
+        super().__init__(client_id, authority=authority, client_credential=client_credential, **kwargs)
 
 
 _msal = types.ModuleType("msal")
 _msal.PublicClientApplication = FakeMsal
+_msal.ConfidentialClientApplication = FakeConfidentialMsal
 sys.modules["msal"] = _msal
 
 os.environ.update(
@@ -149,16 +170,29 @@ def isolated_app(monkeypatch):
     monkeypatch.setattr(app_module.requests, "delete", _no_network)
     monkeypatch.setattr(app_module, "open_simulation_table",
                         lambda: (_ for _ in ()).throw(AssertionError("Unexpected Delta table access")))
-    monkeypatch.setattr(app_module, "_msal_app", None)
+    monkeypatch.setattr(app_module, "_user_clients", {})
     monkeypatch.setattr(app_module, "_pending_sign_ins", {})
     monkeypatch.setattr(app_module, "_last_launch_at", 0.0)
     monkeypatch.setattr(app_module, "_simulation_table_path", None)
     monkeypatch.delenv("APP_URL", raising=False)
     monkeypatch.delenv("FLASK_PORT", raising=False)
+    monkeypatch.delenv("AZURE_CLIENT_ID", raising=False)
+    monkeypatch.delenv("AZURE_CLIENT_SECRET", raising=False)
     app_module.invalidate_simulations_cache()
     FakeMsal.reset()
     yield app_module
     app_module.invalidate_simulations_cache()
+
+
+@pytest.fixture(autouse=True)
+def ambient_request(isolated_app):
+    """Code that asks for a token directly (without going through a route) needs a request: this gives it one,
+    belonging to a signed-in session. Routes called through `client` get their own request, with their own cookie."""
+    with app_module.app.test_request_context("/"):
+        app_module.session["sid"] = "test-sid"
+        app_module.user_client(create=True)
+        FakeMsal.created.clear(); FakeMsal.kinds.clear(); FakeMsal.instances.clear()
+        yield
 
 
 @pytest.fixture
@@ -166,11 +200,31 @@ def app():
     return app_module
 
 
+def make_client(signed_in_session=True, sid="test-sid"):
+    """A browser with its own cookie jar. By default it already has a session (its own MSAL app, created
+    through the same path as a real sign-in); `signed_in_session=False` is a browser that never visited."""
+    app_module.app.config["TESTING"] = True
+    c = app_module.app.test_client()
+    if signed_in_session:
+        with c.session_transaction() as s:
+            s["sid"] = sid
+        with app_module.app.test_request_context("/"):
+            app_module.session["sid"] = sid
+            app_module.user_client(create=True)
+        FakeMsal.created.clear(); FakeMsal.kinds.clear(); FakeMsal.instances.clear()   # setup is not under test
+    return c
+
+
 @pytest.fixture
 def client():
     """Browser on http://localhost (the app's sign-in address), as after a normal start."""
-    app_module.app.config["TESTING"] = True
-    return app_module.app.test_client()
+    return make_client()
+
+
+@pytest.fixture
+def new_client():
+    """Factory for extra browsers (other users): new_client() -> a fresh browser, with or without a session."""
+    return make_client
 
 
 @pytest.fixture

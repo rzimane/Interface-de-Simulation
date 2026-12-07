@@ -38,7 +38,7 @@ def not_busy(app, monkeypatch):
 
 
 # --- sign-in -----------------------------------------------------------------------------------
-def test_msal_app_is_created_once_under_concurrency(app, monkeypatch):
+def test_msal_app_is_created_once_per_session_under_concurrency(app, monkeypatch):
     original_init = FakeMsal.__init__
 
     def slow_init(self, client_id, authority=None, **kwargs):
@@ -46,7 +46,13 @@ def test_msal_app_is_created_once_under_concurrency(app, monkeypatch):
         original_init(self, client_id, authority, **kwargs)
 
     monkeypatch.setattr(FakeMsal, "__init__", slow_init)
-    threads = [threading.Thread(target=app.get_token, args=(app.FABRIC_SCOPE,)) for _ in range(8)]
+
+    def start_sign_in():
+        with app.app.test_request_context("/"):
+            app.session["sid"] = "race-sid"    # the same user double-clicking "sign in"
+            app.user_client(create=True)
+
+    threads = [threading.Thread(target=start_sign_in) for _ in range(8)]
     for t in threads:
         t.start()
     for t in threads:

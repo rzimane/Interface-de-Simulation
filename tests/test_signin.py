@@ -15,9 +15,12 @@ def start_sign_in(client):
     return parse_qs(urlparse(r.headers["Location"]).query)["state"][0]
 
 
-def test_msal_app_uses_the_public_client_and_tenant(app):
-    app.msal_app()
+def test_user_client_uses_the_public_client_and_tenant(app):
+    with app.app.test_request_context("/"):
+        app.session["sid"] = "another-user"
+        app.user_client(create=True)
     assert FakeMsal.created == [(app.CLIENT_ID, "https://login.microsoftonline.com/tenant-test")]
+    assert FakeMsal.kinds == ["public"]
 
 
 def test_app_url_default_and_override(app, monkeypatch):
@@ -107,8 +110,8 @@ def test_result_without_token_or_reason(client, monkeypatch):
 
 def test_expired_pending_sign_ins_are_dropped(client, app, monkeypatch):
     state = start_sign_in(client)
-    flow, at = app._pending_sign_ins[state]
-    app._pending_sign_ins[state] = (flow, at - app.SIGN_IN_FLOW_TTL_S - 1)
+    flow, at, sid = app._pending_sign_ins[state]
+    app._pending_sign_ins[state] = (flow, at - app.SIGN_IN_FLOW_TTL_S - 1, sid)
     r = client.get(f"/?code=ok&state={state}")
     assert r.status_code == 302 and r.headers["Location"] == "/"
     assert app._pending_sign_ins == {}
