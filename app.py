@@ -1,4 +1,4 @@
-from flask import Flask, render_template, jsonify, request, Response, stream_with_context, redirect, session
+from flask import Flask, render_template, jsonify, request, Response, stream_with_context, redirect, session, g
 from dotenv import load_dotenv
 import msal
 import requests
@@ -9,6 +9,8 @@ import time
 import threading
 import html
 import secrets
+import logging
+import sys
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlparse, urlencode
 
@@ -258,6 +260,7 @@ def finish_sign_in():
         return redirect("/")
 
     if "error" in request.args:
+        audit("CONNEXION", "Microsoft", "échec", erreur=request.args.get("error"))
         return sign_in_error_page(request.args.get("error_description") or request.args["error"])
     client = user_client()
     if client is None:
@@ -267,6 +270,7 @@ def finish_sign_in():
     except ValueError as e:                  # réponse qui ne correspond pas à la connexion commencée
         return sign_in_error_page(e)
     if "access_token" not in result:
+        audit("CONNEXION", "Microsoft", "échec", erreur=result.get("error"))
         return sign_in_error_page(result.get("error_description") or result.get("error") or "réponse inattendue")
     _rotate_session_id()
     # Nom affiché du compte (ex. « Imane Rizki »), fourni par Microsoft à la connexion : gardé dans le cookie signé
@@ -275,6 +279,7 @@ def finish_sign_in():
         session["user_name"] = name.strip()[:100]
     else:
         session.pop("user_name", None)
+    audit("CONNEXION", "Microsoft", "OK")
     return redirect("/")                     # adresse propre, sans le code dans la barre d'adresse
 
 
@@ -289,6 +294,7 @@ def auth_callback():
 @app.route("/auth/logout")
 def sign_out():
     """Oublie la session et les jetons de cet utilisateur, puis termine aussi sa session Microsoft."""
+    audit("DECONNEXION", "Microsoft", "OK")
     with _user_clients_lock:
         _user_clients.pop(session.get("sid"), None)
     session.clear()
@@ -328,6 +334,94 @@ def security_headers(response):
         h.setdefault("Strict-Transport-Security", "max-age=31536000")
     if request.path.startswith("/api/"):                     # données métier : jamais gardées en cache
         h.setdefault("Cache-Control", "no-store")
+    return response
+
+
+# --- Requêtes venant d'un autre site (« CSRF ») -------------------------------------------------
+# Le cookie SameSite=Lax bloque déjà l'essentiel. Deuxième barrière : une requête qui modifie des données
+# n'est acceptée que si le navigateur indique qu'elle vient de la page de l'application elle-même.
+UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def own_origins():
+    origins = {request.host_url.rstrip("/")}                 # adresse vue par le serveur (https derrière ProxyFix)
+    canonical = urlparse(app_url())
+    origins.add(f"{canonical.scheme}://{canonical.netloc}")  # adresse officielle (APP_URL)
+    return origins
+
+
+@app.before_request
+def reject_cross_site_requests():
+    if request.method not in UNSAFE_METHODS:
+        return None
+    origin = request.headers.get("Origin")
+    if origin is None and request.referrer:                  # navigateurs anciens : l'adresse de la page d'origine
+        parsed = urlparse(request.referrer)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+    # Sans Origin ni Referer, ce n'est pas un navigateur (outil, script) : il n'envoie pas le cookie
+    # tout seul, ce n'est donc pas une attaque CSRF ; la connexion reste exigée comme partout.
+    if origin is not None and origin not in own_origins():
+        audit("REFUSE_AUTRE_SITE", request.path, 403, origine=origin)
+        g.audited = True                                     # déjà journalisé : pas une 2e ligne après la réponse
+        return jsonify({"success": False, "message": "Requête refusée : elle ne vient pas de l'application."}), 403
+    return None
+
+
+# --- Journal des actions (qui a fait quoi) ---------------------------------------------------------
+# Une ligne JSON par action, préfixée « AUDIT », sur la sortie d'erreur : visible dans App Service
+# (Flux de journaux) et dans Log Analytics si les journaux y sont envoyés.
+audit_logger = logging.getLogger("capasim.audit")
+audit_logger.setLevel(logging.INFO)
+audit_logger.propagate = False
+if not audit_logger.handlers:
+    _audit_handler = logging.StreamHandler(sys.stderr)
+    _audit_handler.setFormatter(logging.Formatter("%(asctime)s AUDIT %(message)s"))
+    audit_logger.addHandler(_audit_handler)
+
+
+def audit(action, cible, statut, **details):
+    """Écrit une ligne du journal des actions. Ne lève jamais d'exception (le journal ne doit pas casser l'action)."""
+    try:
+        entry = {"utilisateur": current_display_name() or "anonyme", "compte": current_username(),
+                 "action": action, "cible": cible, "statut": statut,
+                 "ip": request.remote_addr, **details}
+        audit_logger.info(json.dumps(entry, ensure_ascii=False, default=str))
+    except Exception:
+        app.logger.exception("Journal des actions : écriture impossible")
+
+
+# Actions journalisées automatiquement après la réponse : (méthode, motif d'adresse) -> nom de l'action
+AUDITED_ROUTES = [
+    ("POST", re.compile(r"/api/run-simulation"), "LANCEMENT"),
+    ("POST", re.compile(r"/api/simulations/([^/]+)/status"), "CHANGEMENT_STATUT"),
+    ("DELETE", re.compile(r"/api/simulations/([^/]+)"), "SUPPRESSION"),
+    ("GET", re.compile(r"/api/simulations/([^/]+)/excel"), "TELECHARGEMENT_EXCEL"),
+]
+
+
+@app.after_request
+def audit_actions(response):
+    if g.get("audited"):
+        return response
+    for method, pattern, action in AUDITED_ROUTES:
+        m = pattern.fullmatch(request.path)
+        if request.method != method or not m:
+            continue
+        cible = m.group(1) if m.groups() else request.path
+        details = {}
+        body = response.get_json(silent=True) if response.is_json else None
+        if action == "LANCEMENT":
+            params = request.get_json(silent=True) or {}
+            details["scenario"] = params.get("SIM_DESC") if isinstance(params, dict) else None
+            if isinstance(body, dict) and body.get("job_id"):
+                cible = f"job {body['job_id']}"
+        elif action == "CHANGEMENT_STATUT":
+            params = request.get_json(silent=True) or {}
+            details["nouveau_statut"] = params.get("status") if isinstance(params, dict) else None
+        if response.status_code >= 400 and isinstance(body, dict) and body.get("message"):
+            details["message"] = str(body["message"])[:300]
+        audit(action, cible, response.status_code, **details)
+        break
     return response
 
 
@@ -1006,6 +1100,52 @@ INTEGER_PARAMETERS = {
     "MAX_GAP_BETWEEN_OPS_HOURS",
 }
 
+# Valeurs autorisées pour les paramètres à choix (les mêmes que celles proposées par l'interface).
+# Tout le reste est refusé AVANT d'appeler Fabric : le notebook ne reçoit jamais une valeur inattendue.
+ALLOWED_VALUES = {
+    "CAPACITE_MODE": {"Finie", "Infinie", "Matiere"},
+    "MODE_PLANIF": {"Plutot", "Plutard"},
+    "VERIF_STOCK": {"AUTO", "ACTIVE", "INACTIVE"},
+    "VERIF_ECART_OPS": {"AUTO", "ACTIVE", "INACTIVE"},
+    "VERIF_FENETRE": {"AUTO", "ACTIVE", "INACTIVE"},
+}
+# Codes division : à garder identiques à DIVISION_CODES dans static/app.js
+DIVISION_CODES = {"DIVA", "DIVB", "DIVC", "DIVE", "DIVF", "DIVG", "DIVH", "DIVN", "DIVZ"}
+SIM_DESC_MAX_LENGTH = 200
+# Niveau / filtre de journalisation du notebook : un simple mot (lettres, chiffres, _ et -)
+LOG_WORD_RE = re.compile(r"[A-Za-z0-9_-]{1,30}")
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def check_choice_parameters(data):
+    """Contrôle des paramètres texte (hors dates, contrôlées par validate_dates). Retourne la liste des erreurs."""
+    errors = []
+    for name, allowed in ALLOWED_VALUES.items():
+        if name in data and data[name] not in allowed:
+            errors.append(f"{name} : valeur non autorisée (attendu : {', '.join(sorted(allowed))}).")
+
+    if "SIM_DIVISIONS" in data:
+        value = data["SIM_DIVISIONS"]
+        codes = value.split(",") if isinstance(value, str) else []
+        if value != "ALL" and (not codes or any(c not in DIVISION_CODES for c in codes)
+                               or len(set(codes)) != len(codes)):
+            errors.append("SIM_DIVISIONS : « ALL » ou une liste de codes division connus séparés par des virgules "
+                          f"(codes : {', '.join(sorted(DIVISION_CODES))}).")
+
+    if "SIM_DESC" in data:
+        desc = data["SIM_DESC"]
+        if not isinstance(desc, str) or not desc.strip():
+            errors.append("Nom du scénario : obligatoire.")
+        elif len(desc) > SIM_DESC_MAX_LENGTH:
+            errors.append(f"Nom du scénario : {SIM_DESC_MAX_LENGTH} caractères au maximum.")
+        elif CONTROL_CHARS_RE.search(desc):
+            errors.append("Nom du scénario : caractères de contrôle (retour à la ligne, tabulation...) non autorisés.")
+
+    for name in ("LOG_LEVEL", "LOG_FILTER"):
+        if name in data and not (isinstance(data[name], str) and LOG_WORD_RE.fullmatch(data[name])):
+            errors.append(f"{name} : un seul mot attendu (lettres, chiffres, _ ou -).")
+    return errors
+
 
 def parse_integer(value):
     """Entier envoyé par l'interface (nombre ou texte « 30 »). None si ce n'est pas un entier :
@@ -1027,7 +1167,7 @@ def build_notebook_parameters(data):
     if missing:
         return None, [f"Paramètre manquant : {n}" for n in missing]
 
-    parameters, errors = [], []
+    parameters, errors = [], check_choice_parameters(data)
     for name in PARAMETER_NAMES:
         value = data[name]
         if name in INTEGER_PARAMETERS:

@@ -280,7 +280,7 @@ function viewCreate(){
 
   /* 1. Identification */
   let ident='<div class="grid2form">';
-  ident+='<label class="fld"><span class="lbl">Nom du scénario</span><input type="text" id="c-name" value="'+esc(S.cName)+'" style="width:100%"/></label>';
+  ident+='<label class="fld"><span class="lbl">Nom du scénario</span><input type="text" id="c-name" value="'+esc(S.cName)+'" maxlength="200" style="width:100%"/></label>';
   ident+='<label class="fld"><span class="lbl">Utilisateur</span><input type="text" id="c-user" value="'+esc(S.cUser)+'" readonly title="Compte Microsoft connecté : enregistré comme auteur de la simulation" style="width:100%"/></label>';
   ident+='<label class="fld"><span class="lbl">Date de lancement</span><input type="date" id="c-launch-date" value="'+esc(S.cLaunchDate)+'" style="width:100%" aria-label="Date de lancement"/></label>';
   ident+='</div>';

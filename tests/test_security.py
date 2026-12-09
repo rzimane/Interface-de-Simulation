@@ -1,4 +1,7 @@
 """Security hardening: author of a simulation, security headers, no inline script in the page."""
+import json
+import logging
+import re
 from urllib.parse import urlparse, parse_qs
 
 import pytest
@@ -112,3 +115,144 @@ def test_page_has_no_inline_script(client):
     assert "<script>" not in html
     assert "/static/theme.js" in html and "/static/app.js" in html
     assert client.get("/static/theme.js").status_code == 200
+
+
+# --- allowed values for the simulation parameters -----------------------------------------------
+@pytest.mark.parametrize("name, value", [
+    ("CAPACITE_MODE", "Totale"),
+    ("MODE_PLANIF", "Plutot'; DROP TABLE x; --"),
+    ("VERIF_STOCK", "MAYBE"),
+    ("VERIF_ECART_OPS", ""),
+    ("VERIF_FENETRE", None),
+    ("SIM_DIVISIONS", "DIVA,DIVX"),
+    ("SIM_DIVISIONS", "DIVA,DIVA"),
+    ("SIM_DIVISIONS", ""),
+    ("SIM_DIVISIONS", "DIVA' OR '1'='1"),
+    ("SIM_DESC", "x" * 201),
+    ("SIM_DESC", "   "),
+    ("SIM_DESC", "ligne 1\nligne 2"),
+    ("LOG_LEVEL", "detailed; rm"),
+    ("LOG_FILTER", ""),
+])
+def test_unexpected_parameter_values_are_refused_before_fabric(client, app, valid_params, name, value):
+    r = client.post("/api/run-simulation", json={**valid_params, name: value})   # requests.post would fail the test
+    message = r.get_json()["message"]
+    assert r.status_code == 400 and (name in message or "Nom du scénario" in message)
+
+
+@pytest.mark.parametrize("name, value", [
+    ("CAPACITE_MODE", "Matiere"),
+    ("SIM_DIVISIONS", "ALL"),
+    ("SIM_DIVISIONS", "DIVA,DIVZ,DIVN"),
+    ("SIM_DESC", "Plan d'été « S2 » – 2027"),
+    ("SIM_DESC", "x" * 200),
+    ("VERIF_STOCK", "INACTIVE"),
+])
+def test_allowed_parameter_values_pass(app, valid_params, name, value):
+    parameters, errors = app.build_notebook_parameters({**valid_params, name: value})
+    assert errors is None and {p["name"]: p["value"] for p in parameters}[name] == value
+
+
+def test_page_division_codes_match_the_server(app):
+    source = open("static/app.js", encoding="utf-8").read()
+    line = next(l for l in source.splitlines() if l.startswith("const DIVISION_CODES"))
+    assert set(re.findall(r'"([A-Z]+)"', line)) == app.DIVISION_CODES
+
+
+# --- requests coming from another site -----------------------------------------------------------
+@pytest.fixture
+def table(app, monkeypatch):
+    t = FakeSimulationTable()
+    monkeypatch.setattr(app, "open_simulation_table", lambda: t)
+    return t
+
+
+def test_change_from_another_site_is_refused(client, table):
+    r = client.post("/api/simulations/SIM1/status", json={"status": "valide"},
+                    headers={"Origin": "https://evil.example"})
+    assert r.status_code == 403 and table.updates == []
+
+
+def test_delete_from_another_site_is_refused_by_referer(client, table):
+    r = client.delete("/api/simulations/SIM1", headers={"Referer": "https://evil.example/page"})
+    assert r.status_code == 403 and table.deletes == []
+
+
+def test_null_origin_is_refused(client, table):
+    r = client.post("/api/simulations/SIM1/status", json={"status": "valide"}, headers={"Origin": "null"})
+    assert r.status_code == 403 and table.updates == []
+
+
+def test_change_from_the_app_itself_is_accepted(client, table):
+    r = client.post("/api/simulations/SIM1/status", json={"status": "valide"},
+                    headers={"Origin": "http://localhost", "Referer": "http://localhost/"})
+    assert r.status_code == 200 and len(table.updates) == 1
+
+
+def test_official_address_is_accepted_behind_the_proxy(client, table, monkeypatch):
+    monkeypatch.setenv("APP_URL", "https://capasim.example.net")
+    r = client.post("/api/simulations/SIM1/status", json={"status": "valide"},
+                    headers={"Origin": "https://capasim.example.net"})
+    assert r.status_code == 200
+
+
+def test_reading_is_not_affected_by_the_origin(client, table):
+    r = client.get("/api/simulations", headers={"Origin": "https://evil.example"})
+    assert r.status_code == 200
+
+
+# --- log of who did what -------------------------------------------------------------------------
+@pytest.fixture
+def audit_lines(app):
+    lines = []
+
+    class Collect(logging.Handler):
+        def emit(self, record):
+            lines.append(json.loads(record.getMessage()))
+
+    handler = Collect()
+    app.audit_logger.addHandler(handler)
+    yield lines
+    app.audit_logger.removeHandler(handler)
+
+
+def test_status_change_is_logged(client, table, audit_lines):
+    client.post("/api/simulations/SIM7/status", json={"status": "archive"})
+    entry = audit_lines[-1]
+    assert entry["action"] == "CHANGEMENT_STATUT" and entry["cible"] == "SIM7" and entry["statut"] == 200
+    assert entry["nouveau_statut"] == "archive" and entry["utilisateur"] == "user@example.com"
+
+
+def test_launch_is_logged_with_job_and_name(new_client, app, not_busy, valid_params, monkeypatch, audit_lines):
+    monkeypatch.setattr(app.requests, "post", lambda *a, **k: FakeResponse(
+        202, {}, {"Location": f"https://x/jobs/instances/{JOB_ID}"}))
+    browser = signed_in_through_microsoft(new_client)
+    browser.post("/api/run-simulation", json={**valid_params, "SIM_DESC": "Plan S2"})
+    entry = audit_lines[-1]
+    assert entry["action"] == "LANCEMENT" and entry["cible"] == f"job {JOB_ID}" and entry["statut"] == 202
+    assert entry["utilisateur"] == "Alice Martin" and entry["compte"] == "user@example.com"
+    assert entry["scenario"] == "Plan S2"
+
+
+def test_refused_launch_is_logged_with_the_reason(client, valid_params, audit_lines):
+    client.post("/api/run-simulation", json={**valid_params, "CAPACITE_MODE": "Totale"})
+    entry = audit_lines[-1]
+    assert entry["action"] == "LANCEMENT" and entry["statut"] == 400 and "CAPACITE_MODE" in entry["message"]
+
+
+def test_sign_in_and_sign_out_are_logged(new_client, audit_lines):
+    browser = signed_in_through_microsoft(new_client)
+    browser.get("/auth/logout")
+    actions = [(e["action"], e["statut"]) for e in audit_lines]
+    assert ("CONNEXION", "OK") in actions and ("DECONNEXION", "OK") in actions
+    assert audit_lines[-1]["utilisateur"] == "Alice Martin"       # logged before the session is cleared
+
+
+def test_cross_site_attempt_is_logged(client, table, audit_lines):
+    client.delete("/api/simulations/SIM1", headers={"Origin": "https://evil.example"})
+    assert audit_lines[-1]["action"] == "REFUSE_AUTRE_SITE" and audit_lines[-1]["origine"] == "https://evil.example"
+
+
+def test_reading_the_list_is_not_logged(client, table, audit_lines):
+    client.get("/api/simulations")
+    assert audit_lines == []

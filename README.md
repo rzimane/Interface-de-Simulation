@@ -116,7 +116,7 @@ Both run offline in about a second. They replace Microsoft sign-in, the Fabric A
 - `tests/test_api.py`: every route (list and cache, status, launch, job status, Excel, delete, connection test);
 - `tests/test_azure.py`: one session per user (isolation, session id rotation, expiry, per-user list cache), `/auth/callback`, confidential client, logout, cookie flags, ProxyFix;
 - `tests/test_errors.py`: Fabric / OneLake failing mid-request (the user sees a short message with a reference, the detail goes to the server log);
-- `tests/test_security.py`: author of a simulation taken from the signed-in user's name, `/api/me`, security headers, no inline script;
+- `tests/test_security.py`: author of a simulation taken from the signed-in user's name, `/api/me`, security headers, no inline script, allowed parameter values, requests from other sites, log of actions;
 - `tests/test_onelake.py`: OneLake folder listing, case-insensitive table lookup, row deletion and its check, opening the `Simulation` table;
 - `tests/js/app.test.mjs`: `static/app.js` loaded in a fake browser (`tests/js/harness.mjs`): start-up, form date checks, parameters sent to Fabric, launch, run tracking and resume after reload, status changes, delete.
 
@@ -151,6 +151,19 @@ Simulation IDs must match `SIM<number>`. Excel files are read from `Files/simula
 
 `SIM_USER` is always set by the server to the signed-in user's name as given by Microsoft at sign-in (e.g. "Imane Rizki"; their email if Microsoft gives no name); a value sent by the page is ignored.
 
+Text values are checked before Fabric is called, and anything else returns `400`:
+
+| Parameter | Allowed |
+|---|---|
+| `CAPACITE_MODE` | `Finie`, `Infinie`, `Matiere` |
+| `MODE_PLANIF` | `Plutot`, `Plutard` |
+| `VERIF_STOCK`, `VERIF_ECART_OPS`, `VERIF_FENETRE` | `AUTO`, `ACTIVE`, `INACTIVE` |
+| `SIM_DIVISIONS` | `ALL`, or known division codes separated by commas (`DIVISION_CODES` in `app.py`, the same list as in `static/app.js`) |
+| `SIM_DESC` | 1 to 200 characters, no line breaks or other control characters |
+| `LOG_LEVEL`, `LOG_FILTER` | one word: letters, digits, `_` or `-` |
+
+When a division code is added, update it in both `app.py` and `static/app.js` (a test checks they match).
+
 The four `*_DAYS` / `*_HOURS` values must be whole numbers (a number or a text like `"30"`) and are sent to the notebook as numbers; anything else returns `400` naming the parameter. Everything else is sent as text.
 
 ## Theming
@@ -169,4 +182,6 @@ The four `*_DAYS` / `*_HOURS` values must be whole numbers (a number or a text l
 - The server binds to `127.0.0.1` only and runs with `debug=False`. It is meant for local or internal use, not for direct exposure to the internet.
 - The Delta table is opened directly in OneLake; column names are read case-insensitively.
 - Every response carries security headers: a Content-Security-Policy (only the site's own scripts, no framing by other sites), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `Strict-Transport-Security` over https, and `Cache-Control: no-store` on `/api/`. Keep scripts in `static/` files: an inline `<script>` would be blocked.
+- Requests that change data (`POST`, `DELETE`...) are refused (`403`) when the browser says they come from another site (`Origin` or `Referer` header different from the app's own address). Tools that send neither header are not browsers and are let through; sign-in is still required.
+- Every sign-in, sign-out, launch, status change, deletion, Excel download and refused cross-site request writes one line to the server log, starting with `AUDIT` and followed by JSON: user name, account, action, target (simulation or job), HTTP status, IP address, and the reason when refused. Read them in App Service → Log stream, or in Log Analytics (search for `AUDIT`) if the logs are sent there.
 - Unexpected errors are written to the server log (App Service → Log stream) with a short reference; the user only sees that reference, never the internal detail.
