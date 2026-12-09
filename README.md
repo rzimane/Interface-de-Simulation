@@ -115,7 +115,8 @@ Both run offline in about a second. They replace Microsoft sign-in, the Fabric A
 - `tests/test_signin.py`: the in-tab Microsoft sign-in (redirects, return from Microsoft, errors, 401 on the API);
 - `tests/test_api.py`: every route (list and cache, status, launch, job status, Excel, delete, connection test);
 - `tests/test_azure.py`: one session per user (isolation, session id rotation, expiry, per-user list cache), `/auth/callback`, confidential client, logout, cookie flags, ProxyFix;
-- `tests/test_errors.py`: Fabric / OneLake failing mid-request;
+- `tests/test_errors.py`: Fabric / OneLake failing mid-request (the user sees a short message with a reference, the detail goes to the server log);
+- `tests/test_security.py`: author of a simulation taken from the signed-in account, `/api/me`, security headers, no inline script;
 - `tests/test_onelake.py`: OneLake folder listing, case-insensitive table lookup, row deletion and its check, opening the `Simulation` table;
 - `tests/js/app.test.mjs`: `static/app.js` loaded in a fake browser (`tests/js/harness.mjs`): start-up, form date checks, parameters sent to Fabric, launch, run tracking and resume after reload, status changes, delete.
 
@@ -133,6 +134,7 @@ Backend coverage is 98%. The lines not run are the fallback for old `deltalake` 
 | POST | `/api/simulations/<sim_id>/status` | Updates a scenario's status (`brouillon`, `encours`, `valide`, `archive`) |
 | DELETE | `/api/simulations/<sim_id>` | Deletes a scenario from every result table, its Excel file, then its `Simulation` row (refused while a job runs) |
 | GET | `/api/today` | Today's date from the server clock (`APP_TIMEZONE`, default UTC) |
+| GET | `/api/me` | The signed-in Microsoft account (shown as "Utilisateur" in the form) |
 | GET | `/api/simulations/excel-files` | IDs of simulations that have an Excel file |
 | GET | `/api/simulations/<sim_id>/excel` | Downloads `simulation_<ID>.xlsx` from OneLake |
 | POST | `/api/run-simulation` | Starts the Fabric notebook with the simulation parameters |
@@ -143,9 +145,11 @@ Simulation IDs must match `SIM<number>`. Excel files are read from `Files/simula
 
 ## Simulation parameters
 
-`/api/run-simulation` expects all of these keys in the JSON body, and returns `400` if one is missing:
+`/api/run-simulation` expects all of these keys in the JSON body (except `SIM_USER`), and returns `400` if one is missing:
 
 `CAPACITE_MODE`, `MODE_PLANIF`, `SIM_DESC`, `SIM_USER`, `SIM_DIVISIONS`, `SIM_LAUNCH_DATE`, `SIM_ARRETS_JSON`, `VERIF_STOCK`, `VERIF_ECART_OPS`, `VERIF_FENETRE`, `HORIZON_MP_CRITIQUE_JOURS`, `HORIZON_H_DAYS`, `ADVANCE_RETREAT_DAYS`, `MAX_GAP_BETWEEN_OPS_HOURS`, `HORIZON_DEB`, `HORIZON_FIN`, `LOG_LEVEL`, `LOG_FILTER`
+
+`SIM_USER` is always set by the server to the signed-in Microsoft account; a value sent by the page is ignored.
 
 The four `*_DAYS` / `*_HOURS` values must be whole numbers (a number or a text like `"30"`) and are sent to the notebook as numbers; anything else returns `400` naming the parameter. Everything else is sent as text.
 
@@ -164,3 +168,5 @@ The four `*_DAYS` / `*_HOURS` values must be whole numbers (a number or a text l
 - On Azure set `FLASK_SECRET_KEY` (a long random value, the same everywhere), `APP_URL` (the public https address), `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET`, and register `<APP_URL>/auth/callback` as a "Web" redirect URI in the Entra ID app.
 - The server binds to `127.0.0.1` only and runs with `debug=False`. It is meant for local or internal use, not for direct exposure to the internet.
 - The Delta table is opened directly in OneLake; column names are read case-insensitively.
+- Every response carries security headers: a Content-Security-Policy (only the site's own scripts, no framing by other sites), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `Strict-Transport-Security` over https, and `Cache-Control: no-store` on `/api/`. Keep scripts in `static/` files: an inline `<script>` would be blocked.
+- Unexpected errors are written to the server log (App Service → Log stream) with a short reference; the user only sees that reference, never the internal detail.

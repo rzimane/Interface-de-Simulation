@@ -120,7 +120,7 @@ const S = {
   /* cSections sans 'logs' */
   cSections:{ident:true,cap:true,ident2:true,arrets:true,horizon:true,pos:true,verif:true},
   cName:"Nouveau scénario",
-  cUser:"ADMIN", cLaunchDate:"",
+  cUser:"", cLaunchDate:"",
   cDivisions:[DIVISION_CODES[0]],
   cArrets:[{deb:"",fin:""}],
   cHorizonRegroup:4,
@@ -130,6 +130,18 @@ const S = {
   cErrors:[], cBadArrets:[], cBadHorizon:false,
   _lastRenderedView:null,
 };
+
+/* « Utilisateur » : le compte Microsoft connecté, fourni par le serveur (champ en lecture seule). */
+async function prefillUser(){
+  try{
+    const r=await api("/api/me"); const d=await r.json();
+    if(r.ok && d.success && d.user){
+      if(S.view==="create") syncCreateForm();      // ne pas écraser ce que l'utilisateur vient de saisir
+      S.cUser=d.user;
+      if(S.view==="create") render();
+    }
+  }catch(e){}
+}
 
 /* Date de lancement préremplie avec la date du jour DU SERVEUR (/api/today), jamais l'horloge du navigateur.
    Si le serveur ne répond pas, le champ reste vide : le notebook prend alors la date du jour. */
@@ -151,13 +163,13 @@ function badge(txt,tone,ic){ return '<span class="badge'+(tone?(' b-'+tone):'')+
 function statusCell(sim){
   const st = STATUS_SIM[sim.status] || STATUS_SIM.brouillon;
   const trans = STATUS_TRANSITIONS[sim.status] || STATUS_TRANSITIONS.brouillon;
-  let h='<div class="rel"><button class="simstatus sstat-btn" data-act="status-toggle" data-id="'+sim.id+'" title="Changer le statut">';
+  let h='<div class="rel"><button class="simstatus sstat-btn" data-act="status-toggle" data-id="'+esc(sim.id)+'" title="Changer le statut">';
   h+='<span class="sstat '+st.cls+'">'+st.letter+'</span>';
   h+='<span class="k">'+st.label+icon("ChevronDown",11)+'</span></button>';
   if(S.statusMenu===sim.id){
     h+='<div class="overlay" data-act="status-close"></div><div class="menu status-menu">';
     h+='<div class="mhd">Changer le statut</div>';
-    trans.forEach(function(t){ h+='<button data-act="status-set" data-id="'+sim.id+'" data-to="'+t.to+'">'+icon(t.icon,14)+esc(t.label)+'</button>'; });
+    trans.forEach(function(t){ h+='<button data-act="status-set" data-id="'+esc(sim.id)+'" data-to="'+t.to+'">'+icon(t.icon,14)+esc(t.label)+'</button>'; });
     h+='</div>';
   }
   return h+'</div>';
@@ -225,16 +237,16 @@ function viewList(){
         h+='</div>';
         const hasXl = EXCEL_IDS===null ? true : EXCEL_IDS.has(s.id);
         const dlBusy = !!EXCEL_DOWNLOADING[s.id];
-        h+='<button class="iconbtn" data-act="download-excel" data-id="'+s.id+'" '+((hasXl&&!dlBusy)?'':'disabled ')
+        h+='<button class="iconbtn" data-act="download-excel" data-id="'+esc(s.id)+'" '+((hasXl&&!dlBusy)?'':'disabled ')
           +'title="'+(hasXl?"Télécharger le fichier Excel":"Aucun fichier Excel pour cette simulation")+'"'
           +(hasXl?'':' style="opacity:.35;cursor:not-allowed"')+'>'
           +(dlBusy?icon("Activity",16,"spin"):icon("Download",16))+'</button>';
         h+=statusCell(s);
-        h+='<div class="rel"><button class="iconbtn" data-act="menu-toggle" data-id="'+s.id+'">'+icon("Settings2",16)+'</button>';
+        h+='<div class="rel"><button class="iconbtn" data-act="menu-toggle" data-id="'+esc(s.id)+'">'+icon("Settings2",16)+'</button>';
         if(S.menu===s.id){
           h+='<div class="overlay" data-act="menu-close"></div><div class="menu">';
-          h+='<button data-act="retain" data-id="'+s.id+'" '+(s.retained?"disabled":"")+'>'+icon("Star",14)+(s.retained?"Déjà retenu":"Retenir ce scénario")+'</button>';
-          h+='<button class="red" data-act="delete" data-id="'+s.id+'">'+icon("Trash2",14)+'Supprimer</button>';
+          h+='<button data-act="retain" data-id="'+esc(s.id)+'" '+(s.retained?"disabled":"")+'>'+icon("Star",14)+(s.retained?"Déjà retenu":"Retenir ce scénario")+'</button>';
+          h+='<button class="red" data-act="delete" data-id="'+esc(s.id)+'">'+icon("Trash2",14)+'Supprimer</button>';
           h+='</div>';
         }
         h+='</div></div>';
@@ -269,7 +281,7 @@ function viewCreate(){
   /* 1. Identification */
   let ident='<div class="grid2form">';
   ident+='<label class="fld"><span class="lbl">Nom du scénario</span><input type="text" id="c-name" value="'+esc(S.cName)+'" style="width:100%"/></label>';
-  ident+='<label class="fld"><span class="lbl">Utilisateur</span><input type="text" id="c-user" value="'+esc(S.cUser)+'" style="width:100%"/></label>';
+  ident+='<label class="fld"><span class="lbl">Utilisateur</span><input type="text" id="c-user" value="'+esc(S.cUser)+'" readonly title="Compte Microsoft connecté : enregistré comme auteur de la simulation" style="width:100%"/></label>';
   ident+='<label class="fld"><span class="lbl">Date de lancement</span><input type="date" id="c-launch-date" value="'+esc(S.cLaunchDate)+'" style="width:100%" aria-label="Date de lancement"/></label>';
   ident+='</div>';
   h+=section("ident","Identification","ClipboardList",ident);
@@ -391,7 +403,6 @@ function syncCreateForm(){
   if(S.view!=="create") return;
   const gv = id => { const el=document.getElementById(id); return el?el.value:null; };
   const v = gv("c-name"); if(v!==null) S.cName=v;
-  const u = gv("c-user"); if(u!==null) S.cUser=u;
   const ld = gv("c-launch-date"); if(ld!==null) S.cLaunchDate=ld;
   const hr = gv("c-horizon-regroup"); if(hr!==null) S.cHorizonRegroup=+hr||1;
   const hm = gv("c-hormat"); if(hm!==null) S.cHorMat=+hm||0;
@@ -543,7 +554,7 @@ function buildLaunchParameters(){
       : (S.cPos === "auplustot" ? "Plutot" : "Plutard"),
 
     SIM_DESC: (S.cName || "").trim() || "Nouveau scénario",
-    SIM_USER: S.cUser || "ADMIN",
+    SIM_USER: S.cUser,                 /* indicatif : le serveur enregistre toujours le compte connecté */
     SIM_DIVISIONS: S.cDivisions.length === DIVISION_CODES.length
       ? "ALL"
       : S.cDivisions.join(","),
@@ -794,6 +805,7 @@ document.addEventListener("change",function(e){
 render();
 loadSims();
 prefillLaunchDate();
+prefillUser();
 resumeRun();
 
 /* Bascule clair / sombre (le thème initial est posé dans <head>, avant l'affichage) */

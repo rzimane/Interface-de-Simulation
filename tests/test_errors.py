@@ -21,18 +21,30 @@ def assert_json_error(r, status, text):
     assert body["success"] is False and text in str(body["message"])
 
 
-def test_status_write_failure_clears_cache_and_reports(client, app, monkeypatch):
+def assert_hidden_error(r, status, caplog):
+    """Unexpected error: the user gets a short message with a reference, never the internal detail;
+    the full detail (with the same reference) goes to the server log."""
+    assert r.status_code == status
+    body = r.get_json()
+    message = str(body["message"])
+    assert body["success"] is False and "réf. " in message and "unreachable" not in message
+    ref = message.split("réf. ")[1][:8]
+    logged = [rec for rec in caplog.records if ref in rec.getMessage()]
+    assert logged and "unreachable" in caplog.text
+
+
+def test_status_write_failure_clears_cache_and_reports(client, app, monkeypatch, caplog):
     table = FakeSimulationTable()
     table.update = boom
     monkeypatch.setattr(app, "open_simulation_table", lambda: table)
     app._sims_cache["data"] = ["old"]
-    assert_json_error(client.post("/api/simulations/SIM1/status", json={"status": "valide"}), 500, "unreachable")
+    assert_hidden_error(client.post("/api/simulations/SIM1/status", json={"status": "valide"}), 500, caplog)
     assert app._sims_cache["data"] is None          # we don't know what was written: reread next time
 
 
-def test_excel_list_failure(client, app, monkeypatch):
+def test_excel_list_failure(client, app, monkeypatch, caplog):
     monkeypatch.setattr(app.requests, "get", boom)
-    assert_json_error(client.get("/api/simulations/excel-files"), 500, "unreachable")
+    assert_hidden_error(client.get("/api/simulations/excel-files"), 500, caplog)
 
 
 def test_excel_download_onelake_error(client, app, monkeypatch):
@@ -42,9 +54,9 @@ def test_excel_download_onelake_error(client, app, monkeypatch):
     assert upstream.closed
 
 
-def test_excel_download_network_error(client, app, monkeypatch):
+def test_excel_download_network_error(client, app, monkeypatch, caplog):
     monkeypatch.setattr(app.requests, "get", boom)
-    assert_json_error(client.get("/api/simulations/SIM1/excel"), 500, "unreachable")
+    assert_hidden_error(client.get("/api/simulations/SIM1/excel"), 500, caplog)
 
 
 def test_delete_excel_network_error_keeps_simulation(client, app, not_busy, monkeypatch):
@@ -54,23 +66,24 @@ def test_delete_excel_network_error_keeps_simulation(client, app, not_busy, monk
     monkeypatch.setattr(app, "delete_simulation_rows", lambda *a, **k: {"status": "ok", "rows": 0})
     monkeypatch.setattr(app.requests, "delete", boom)
     r = client.delete("/api/simulations/SIM1")
-    assert r.status_code == 500 and "unreachable" in r.get_json()["errors"]["excel"]
+    excel = r.get_json()["errors"]["excel"]
+    assert r.status_code == 500 and "réf. " in excel and "unreachable" not in excel
     assert table.deletes == []
 
 
-def test_delete_unexpected_failure(client, app, not_busy, monkeypatch):
+def test_delete_unexpected_failure(client, app, not_busy, monkeypatch, caplog):
     monkeypatch.setattr(app, "open_simulation_table", boom)
-    assert_json_error(client.delete("/api/simulations/SIM1"), 500, "unreachable")
+    assert_hidden_error(client.delete("/api/simulations/SIM1"), 500, caplog)
 
 
-def test_test_fabric_network_error(client, app, monkeypatch):
+def test_test_fabric_network_error(client, app, monkeypatch, caplog):
     monkeypatch.setattr(app.requests, "get", boom)
-    assert_json_error(client.get("/api/test-fabric"), 500, "unreachable")
+    assert_hidden_error(client.get("/api/test-fabric"), 500, caplog)
 
 
-def test_launch_fabric_unreachable(client, app, not_busy, valid_params, monkeypatch):
+def test_launch_fabric_unreachable(client, app, not_busy, valid_params, monkeypatch, caplog):
     monkeypatch.setattr(app.requests, "post", boom)
-    assert_json_error(client.post("/api/run-simulation", json=valid_params), 500, "unreachable")
+    assert_hidden_error(client.post("/api/run-simulation", json=valid_params), 500, caplog)
     assert app._last_launch_at == 0.0              # a failed launch does not block the next one
 
 
@@ -83,9 +96,9 @@ def test_launch_rejected_while_another_is_being_sent(client, app, valid_params):
     assert r.status_code == 409 and r.get_json()["busy"]
 
 
-def test_job_status_network_error(client, app, monkeypatch):
+def test_job_status_network_error(client, app, monkeypatch, caplog):
     monkeypatch.setattr(app.requests, "get", boom)
-    assert_json_error(client.get(f"/api/job-status/{JOB_ID}"), 500, "unreachable")
+    assert_hidden_error(client.get(f"/api/job-status/{JOB_ID}"), 500, caplog)
 
 
 def test_no_running_job_lets_the_action_through(app, monkeypatch):

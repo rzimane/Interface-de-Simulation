@@ -122,7 +122,8 @@ def test_read_racing_a_write_is_not_cached(app, table, monkeypatch):
 def test_list_error_returns_500(client, app, monkeypatch):
     monkeypatch.setattr(app, "open_simulation_table", lambda: (_ for _ in ()).throw(RuntimeError("lakehouse down")))
     r = client.get("/api/simulations")
-    assert r.status_code == 500 and "lakehouse down" in r.get_json()["message"]
+    message = r.get_json()["message"]
+    assert r.status_code == 500 and "réf. " in message and "lakehouse down" not in message
 
 
 # --- status ---------------------------------------------------------------------------------------

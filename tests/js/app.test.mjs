@@ -43,6 +43,24 @@ describe("start-up", () => {
     assert.equal(app.get("S.cLaunchDate"), "2026-12-03");
   });
 
+  test("the user field shows the signed-in Microsoft account", async () => {
+    const app = await started();
+    assert.equal(app.get("S.cUser"), "user@example.com");
+  });
+
+  test("simulation ids are escaped in the page", async () => {
+    const app = await started({
+      routes: {
+        "/api/simulations": () => json({ success: true, simulations: [
+          { id: 'SIM1"><b>x', name: "Plan", created: "2026-11-05T10:00:00", divisions: ["DIVA"],
+            capacityMode: "finie", positioning: "auplustot", status: "valide" },
+        ] }),
+      },
+    });
+    assert.doesNotMatch(app.html("app"), /"><b>x/);
+    assert.match(app.html("app"), /SIM1&quot;&gt;&lt;b&gt;x/);
+  });
+
   test("Excel list failure leaves downloads enabled (unknown)", async () => {
     const app = await started({
       routes: { "/api/simulations/excel-files": () => json({ success: false }, 500) },

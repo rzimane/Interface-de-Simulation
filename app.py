@@ -181,6 +181,29 @@ def is_signed_in():
         return False
 
 
+def current_username():
+    """Compte Microsoft de l'utilisateur connecté (ex. prenom.nom@domaine.com), ou None.
+    C'est lui, et non un champ saisi dans la page, qui est enregistré comme auteur d'une simulation."""
+    client = user_client()
+    accounts = client.get_accounts() if client is not None else []
+    return (accounts[0].get("username") or None) if accounts else None
+
+
+def log_error(what):
+    """À appeler dans un `except` : journalise l'erreur complète (visible dans le flux de journaux d'App Service)
+    et renvoie une courte référence qui permet de la retrouver."""
+    ref = secrets.token_hex(4)
+    app.logger.exception("Erreur pendant %s [réf. %s]", what, ref)
+    return ref
+
+
+def internal_error(what):
+    """À appeler dans un `except` : message pour l'utilisateur, sans détail interne (le détail est journalisé)."""
+    ref = log_error(what)
+    return f"Erreur inattendue pendant {what} (réf. {ref}). Réessayez ; si le problème continue, " \
+           f"donnez cette référence à l'administrateur."
+
+
 def _prune_sign_ins(now):
     for state in [s for s, (_, at, _sid) in _pending_sign_ins.items() if now - at > SIGN_IN_FLOW_TTL_S]:
         del _pending_sign_ins[state]
@@ -267,6 +290,39 @@ def require_sign_in():
 @app.errorhandler(SignInRequired)
 def sign_in_required(e):
     return jsonify({"success": False, "signin": True, "message": str(e)}), 401
+
+
+# Politique de sécurité du contenu : la page ne charge que ses propres fichiers (aucun script en ligne,
+# aucun site tiers) et ne peut pas être affichée dans un cadre d'un autre site (contre le « clickjacking »).
+# 'unsafe-inline' pour les styles seulement : l'interface utilise des attributs style="...", sans risque d'exécution.
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+    "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+)
+
+
+@app.after_request
+def security_headers(response):
+    """En-têtes de sécurité ajoutés à toutes les réponses."""
+    h = response.headers
+    h.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+    h.setdefault("X-Frame-Options", "DENY")                 # anciens navigateurs (frame-ancestors pour les autres)
+    h.setdefault("X-Content-Type-Options", "nosniff")
+    h.setdefault("Referrer-Policy", "same-origin")
+    if request.is_secure:                                    # https (Azure, via ProxyFix) : https obligatoire 1 an
+        h.setdefault("Strict-Transport-Security", "max-age=31536000")
+    if request.path.startswith("/api/"):                     # données métier : jamais gardées en cache
+        h.setdefault("Cache-Control", "no-store")
+    return response
+
+
+@app.route("/api/me")
+def who_am_i():
+    """Compte Microsoft connecté, affiché comme « Utilisateur » dans le formulaire de création."""
+    user = current_username()
+    if not user:
+        raise SignInRequired()
+    return jsonify({"success": True, "user": user})
 
 
 def storage_options():
@@ -422,10 +478,10 @@ def list_simulations():
 
     except SignInRequired:
         raise                  # -> 401 : la page part se reconnecter
-    except Exception as e:
+    except Exception:
         return jsonify({
             "success": False,
-            "message": str(e)
+            "message": internal_error("la lecture des scénarios")
         }), 500
 
 
@@ -454,10 +510,10 @@ def update_simulation_status(sim_id):
 
     except SignInRequired:
         raise                  # -> 401 : la page part se reconnecter
-    except Exception as e:
+    except Exception:
         return jsonify({
             "success": False,
-            "message": str(e)
+            "message": internal_error("le changement de statut")
         }), 500
 
 
@@ -624,8 +680,8 @@ def delete_simulation(sim_id):
             t0 = time.time()
             try:
                 report[name] = delete_simulation_rows(name, sim_id, options, base, dir_cache)
-            except Exception as e:
-                errors[name] = str(e)
+            except Exception:
+                errors[name] = f"erreur (réf. {log_error('la suppression dans ' + name)})"
             print(f"[DELETE {sim_id}] {name} : {time.time() - t0:.1f}s -> "
                   f"{errors.get(name) or report.get(name)}", flush=True)
 
@@ -639,8 +695,8 @@ def delete_simulation(sim_id):
                 report["excel"] = {"status": "absent"}
             else:
                 errors["excel"] = f"OneLake {r.status_code} : {r.text[:200]}"
-        except Exception as e:
-            errors["excel"] = str(e)
+        except Exception:
+            errors["excel"] = f"erreur (réf. {log_error('la suppression du fichier Excel')})"
 
         # 3) en dernier : la ligne de la table Simulation (seulement si tout le reste a réussi)
         if errors:
@@ -670,8 +726,8 @@ def delete_simulation(sim_id):
 
     except SignInRequired:
         raise                  # -> 401 : la page part se reconnecter
-    except Exception as e:
-        return jsonify({"success": False, "message": str(e)}), 500
+    except Exception:
+        return jsonify({"success": False, "message": internal_error("la suppression")}), 500
 
 
 @app.route("/api/simulations/excel-files")
@@ -688,8 +744,8 @@ def list_excel_files():
 
     except SignInRequired:
         raise                  # -> 401 : la page part se reconnecter
-    except Exception as e:
-        return jsonify({"success": False, "message": str(e)}), 500
+    except Exception:
+        return jsonify({"success": False, "message": internal_error("la liste des fichiers Excel")}), 500
 
 
 @app.route("/api/simulations/<sim_id>/excel")
@@ -723,8 +779,8 @@ def download_simulation_excel(sim_id):
 
     except SignInRequired:
         raise                  # -> 401 : la page part se reconnecter
-    except Exception as e:
-        return jsonify({"success": False, "message": str(e)}), 500
+    except Exception:
+        return jsonify({"success": False, "message": internal_error("le téléchargement du fichier Excel")}), 500
 
 
 @app.route("/api/test-fabric")
@@ -752,10 +808,10 @@ def test_fabric():
 
     except SignInRequired:
         raise                  # -> 401 : la page part se reconnecter
-    except Exception as e:
+    except Exception:
         return jsonify({
             "success": False,
-            "message": str(e)
+            "message": internal_error("le test de connexion à Fabric")
         }), 500
 
 
@@ -785,11 +841,11 @@ def busy_or_unknown(fabric_token, action):
     409 si un job tourne, 503 si on n'a pas pu le vérifier (par sécurité on bloque aussi)."""
     try:
         active = running_notebook_jobs(fabric_token)
-    except Exception as e:
-        app.logger.warning("Vérification des jobs en cours impossible : %s", e)
+    except Exception:
+        ref = log_error("la vérification des jobs en cours")
         return jsonify({
             "success": False, "busy": True,
-            "message": f"Impossible de vérifier si une simulation est en cours ({e}). "
+            "message": f"Impossible de vérifier si une simulation est en cours (réf. {ref}). "
                        f"Par sécurité, {action} est bloqué : réessayez dans un instant.",
         }), 503
     if active:
@@ -979,6 +1035,12 @@ def _run_simulation():
                 "message": "Paramètres invalides."
             }), 400
 
+        # L'auteur est le compte connecté, jamais une valeur envoyée par la page (qui pourrait être modifiée)
+        user = current_username()
+        if not user:
+            raise SignInRequired()
+        data = {**data, "SIM_USER": user}
+
         # Tout est validé AVANT d'appeler Fabric
         date_errors = validate_dates(data)
         if date_errors:
@@ -1039,10 +1101,10 @@ def _run_simulation():
 
     except SignInRequired:
         raise                  # -> 401 : la page part se reconnecter
-    except Exception as e:
+    except Exception:
         return jsonify({
             "success": False,
-            "message": str(e)
+            "message": internal_error("le lancement de la simulation")
         }), 500
 
 
@@ -1092,10 +1154,10 @@ def job_status(job_id):
 
     except SignInRequired:
         raise                  # -> 401 : la page part se reconnecter
-    except Exception as e:
+    except Exception:
         return jsonify({
             "success": False,
-            "message": str(e)
+            "message": internal_error("le suivi de la simulation")
         }), 500
 
 

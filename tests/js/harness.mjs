@@ -39,6 +39,7 @@ const DEFAULT_ROUTES = {
   "/api/simulations": () => json({ success: true, simulations: [] }),
   "/api/simulations/excel-files": () => json({ success: true, ids: [] }),
   "/api/today": () => json({ success: true, today: "2026-12-03" }),
+  "/api/me": () => json({ success: true, user: "user@example.com" }),
 };
 
 /**
