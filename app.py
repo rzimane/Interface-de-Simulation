@@ -189,6 +189,15 @@ def current_username():
     return (accounts[0].get("username") or None) if accounts else None
 
 
+def current_display_name():
+    """Nom de l'utilisateur connecté tel qu'enregistré dans Entra ID (ex. « Imane Rizki »), ou à défaut son
+    adresse ; None s'il n'est pas connecté. Il vient de Microsoft (cookie signé), jamais d'une saisie dans la page."""
+    account = current_username()
+    if not account:
+        return None
+    return session.get("user_name") or account
+
+
 def log_error(what):
     """À appeler dans un `except` : journalise l'erreur complète (visible dans le flux de journaux d'App Service)
     et renvoie une courte référence qui permet de la retrouver."""
@@ -260,6 +269,12 @@ def finish_sign_in():
     if "access_token" not in result:
         return sign_in_error_page(result.get("error_description") or result.get("error") or "réponse inattendue")
     _rotate_session_id()
+    # Nom affiché du compte (ex. « Imane Rizki »), fourni par Microsoft à la connexion : gardé dans le cookie signé
+    name = (result.get("id_token_claims") or {}).get("name")
+    if isinstance(name, str) and name.strip():
+        session["user_name"] = name.strip()[:100]
+    else:
+        session.pop("user_name", None)
     return redirect("/")                     # adresse propre, sans le code dans la barre d'adresse
 
 
@@ -318,11 +333,12 @@ def security_headers(response):
 
 @app.route("/api/me")
 def who_am_i():
-    """Compte Microsoft connecté, affiché comme « Utilisateur » dans le formulaire de création."""
-    user = current_username()
-    if not user:
+    """Utilisateur connecté, affiché comme « Utilisateur » dans le formulaire de création :
+    son nom (ex. « Imane Rizki »), et son compte Microsoft."""
+    name = current_display_name()
+    if not name:
         raise SignInRequired()
-    return jsonify({"success": True, "user": user})
+    return jsonify({"success": True, "user": name, "account": current_username()})
 
 
 def storage_options():
@@ -1035,8 +1051,8 @@ def _run_simulation():
                 "message": "Paramètres invalides."
             }), 400
 
-        # L'auteur est le compte connecté, jamais une valeur envoyée par la page (qui pourrait être modifiée)
-        user = current_username()
+        # L'auteur est l'utilisateur connecté (son nom Entra ID), jamais une valeur envoyée par la page
+        user = current_display_name()
         if not user:
             raise SignInRequired()
         data = {**data, "SIM_USER": user}

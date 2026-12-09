@@ -60,7 +60,8 @@ class FakeMsal:
         if auth_response.get("code") == "expired-code":
             return {"error": "invalid_grant", "error_description": "AADSTS70008: the code has expired."}
         self.own_sign_in = True
-        return {"access_token": "token-for-api.fabric.microsoft.com"}
+        return {"access_token": "token-for-api.fabric.microsoft.com",
+                "id_token_claims": {"name": "Alice Martin", "preferred_username": "user@example.com"}}
 
     @classmethod
     def reset(cls):

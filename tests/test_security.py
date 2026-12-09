@@ -1,4 +1,6 @@
 """Security hardening: author of a simulation, security headers, no inline script in the page."""
+from urllib.parse import urlparse, parse_qs
+
 import pytest
 
 from conftest import FakeMsal, FakeResponse, FakeSimulationTable
@@ -34,9 +36,41 @@ def test_launch_works_without_sim_user_in_the_body(client, app, not_busy, valid_
     assert client.post("/api/run-simulation", json=body).status_code == 202
 
 
-def test_me_returns_the_signed_in_account(client):
-    r = client.get("/api/me")
-    assert r.status_code == 200 and r.get_json() == {"success": True, "user": "user@example.com"}
+def test_me_without_a_name_falls_back_to_the_account(client):
+    r = client.get("/api/me")                     # session from before names were kept: no name in it
+    assert r.status_code == 200
+    assert r.get_json() == {"success": True, "user": "user@example.com", "account": "user@example.com"}
+
+
+def signed_in_through_microsoft(new_client):
+    FakeMsal.signed_in = False
+    browser = new_client(False)
+    login = browser.get("/auth/login")
+    state = parse_qs(urlparse(login.headers["Location"]).query)["state"][0]
+    assert browser.get(f"/auth/callback?code=ok&state={state}").status_code == 302
+    return browser
+
+
+def test_me_shows_the_name_given_by_microsoft(new_client):
+    r = signed_in_through_microsoft(new_client).get("/api/me")
+    assert r.get_json() == {"success": True, "user": "Alice Martin", "account": "user@example.com"}
+
+
+def test_launch_records_the_name_given_by_microsoft(new_client, app, not_busy, valid_params, monkeypatch):
+    posted = []
+    monkeypatch.setattr(app.requests, "post", lambda url, headers=None, json=None, timeout=None: posted.append(json)
+                        or FakeResponse(202, {}, {"Location": f"https://x/jobs/instances/{JOB_ID}"}))
+    browser = signed_in_through_microsoft(new_client)
+    assert browser.post("/api/run-simulation", json={**valid_params, "SIM_USER": "ADMIN"}).status_code == 202
+    params = {p["name"]: p["value"] for p in posted[0]["parameters"]}
+    assert params["SIM_USER"] == "Alice Martin"
+
+
+def test_name_is_forgotten_at_logout(new_client):
+    browser = signed_in_through_microsoft(new_client)
+    browser.get("/auth/logout")
+    with browser.session_transaction() as s:
+        assert "user_name" not in s
 
 
 def test_me_requires_sign_in(new_client):
