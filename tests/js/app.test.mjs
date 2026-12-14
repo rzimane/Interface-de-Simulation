@@ -389,3 +389,34 @@ describe("status and delete", () => {
     assert.match(app.toast(), /Suppression incomplète/);
   });
 });
+
+// --- rename ------------------------------------------------------------------------------------
+describe("rename", () => {
+  const sim = { id: "SIM1", name: "Ancien", created: "2026-11-05T10:00:00", divisions: ["DIVA"],
+    capacityMode: "finie", positioning: "auplustot", status: "brouillon" };
+  const start = async reply => {
+    const app = await started({ routes: {
+      "/api/simulations": url => url.endsWith("/name") ? reply() : json({ success: true, simulations: [sim] }),
+    } });
+    app.click({ act: "rename-start", id: "SIM1" });
+    app.set("S.rename.value = ' Nouveau '");
+    app.click({ act: "rename-save" });
+    await app.settle();
+    return app;
+  };
+
+  test("saves the new name and shows it", async () => {
+    const app = await start(() => json({ success: true, name: "Nouveau" }));
+    assert.equal(app.get("SIMS[0].name"), "Nouveau");
+    assert.equal(app.get("S.rename"), null);
+    const call = app.calls.find(c => c.url.endsWith("/name"));
+    assert.deepEqual(JSON.parse(call.body), { name: "Nouveau" });
+  });
+
+  test("keeps the old name and the input when saving fails", async () => {
+    const app = await start(() => json({ success: false, message: "Refusé" }, 500));
+    assert.equal(app.get("SIMS[0].name"), "Ancien");
+    assert.equal(app.get("S.rename.value"), " Nouveau ");
+    assert.match(app.toast(), /Refusé/);
+  });
+});

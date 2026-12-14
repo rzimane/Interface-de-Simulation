@@ -1,6 +1,9 @@
 "use strict";
 
 const IP = {
+  Pencil:'<path d="M17 3a2.83 2.83 0 0 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/>',
+  X:'<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
+  Check:'<polyline points="20 6 9 17 4 12"/>',
   Activity:'<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
   AlertTriangle:'<path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
   Boxes:'<path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><polyline points="3.29 7 12 12 20.71 7"/><line x1="12" y1="22" x2="12" y2="12"/>',
@@ -117,6 +120,7 @@ function sameDivSet(a,b){ return (a||[]).slice().sort().join(',')===(b||[]).slic
 const S = {
   view:"list", cycleDiv:{}, filter:"all",
   openCycles:{}, menu:null, statusMenu:null, pendingStatus:null, pendingDelete:null, running:false,
+  rename:null,                 // renommage en cours : {id, value, busy, focus}
   /* cSections sans 'logs' */
   cSections:{ident:true,cap:true,ident2:true,arrets:true,horizon:true,pos:true,verif:true},
   cName:"Nouveau scénario",
@@ -187,6 +191,20 @@ function runNote(){
   return '<div class="note">'+icon("Activity",12,"spin")+who+esc(S.runMsg)+'</div>';
 }
 
+/* Nom d'un scénario dans la liste : texte + crayon, ou champ de saisie pendant le renommage. */
+function nameCell(s){
+  const star = s.retained?icon("Star",14,"txt-emerald"):"";
+  const r = S.rename;
+  if(!r || r.id!==s.id){
+    return '<div class="name">'+star+'<span>'+esc(s.name)+'</span><button type="button" class="iconbtn rename-btn" data-act="rename-start" data-id="'+esc(s.id)+'" title="Renommer" aria-label="Renommer le scénario">'+icon("Pencil",13)+'</button></div>';
+  }
+  const off = r.busy?' disabled':'';
+  return '<div class="name">'+star
+    +'<input type="text" id="rename-input" class="rename-input" value="'+esc(r.value)+'" maxlength="200" aria-label="Nom du scénario"'+off+'/>'
+    +'<button type="button" class="iconbtn" data-act="rename-save" title="Enregistrer (Entrée)" aria-label="Enregistrer"'+off+'>'+(r.busy?icon("Activity",15,"spin"):icon("Check",15))+'</button>'
+    +'<button type="button" class="iconbtn" data-act="rename-cancel" title="Annuler (Échap)" aria-label="Annuler"'+off+'>'+icon("X",15)+'</button></div>';
+}
+
 function viewList(){
   const groups={};
   SIMS.forEach(s=>{ if(S.filter==="retained" && !s.retained) return; (groups[s.cycle]=groups[s.cycle]||[]).push(s); });
@@ -232,7 +250,7 @@ function viewList(){
         const cm=capMeta(s.capacityMode);
         h+='<div class="rowline'+(s.retained?" ret":"")+(s.status==="archive"?" archived":"")+'">';
         h+='<div class="linkbtn">';
-          h+='<div class="name">'+(s.retained?icon("Star",14,"txt-emerald"):"")+esc(s.name)+'</div>';
+          h+=nameCell(s);
           h+='<div class="badges">'+divBadges(s.divisions,"violet","Building2")+badge(cm.label,cm.tone,cm.ic)+badge(s.positioning==="auplustot"?"Au plus tôt":"Au plus tard",null,"Clock")+'</div>';
         h+='</div>';
         const hasXl = EXCEL_IDS===null ? true : EXCEL_IDS.has(s.id);
@@ -517,13 +535,44 @@ function modalHtml(){
     +'<button class="btn btn-amber" data-act="confirm-ok">Confirmer</button></div></div></div>';
 }
 
+async function saveName(){
+  const r=S.rename; if(!r || r.busy) return;
+  const sim=SIMS.find(s=>s.id===r.id);
+  const name=r.value.trim();
+  if(!sim || name===sim.name){ S.rename=null; render(); return; }   // rien à enregistrer
+  if(!name){ showToast("Le nom du scénario est obligatoire.","AlertTriangle","red"); return; }
+  r.busy=true; render();
+  try{
+    const resp = await api("/api/simulations/"+encodeURIComponent(r.id)+"/name",{
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({name:name})
+    });
+    const data = await resp.json();
+    if(!resp.ok || !data.success) throw new Error(data.message || "Échec du renommage.");
+    SIMS=SIMS.map(s=>s.id===r.id?Object.assign({},s,{name:data.name}):s);
+    S.rename=null; render();
+    showToast("Scénario renommé","CheckCircle2");
+  }catch(err){
+    r.busy=false; r.focus=true; render();      // la saisie est conservée pour réessayer
+    showToast(err.message,"AlertTriangle","red");
+  }
+}
+
 function render(){
   syncCreateForm();
+  // La page est reconstruite à chaque rendu (ex. suivi d'un calcul) : on garde le curseur dans le champ de renommage
+  const old=document.getElementById("rename-input");
+  const caret=(old && document.activeElement===old) ? [old.selectionStart,old.selectionEnd] : null;
   document.getElementById("scount").innerHTML=icon("ListChecks",13)+" "+(SIMS_LOADING?"Chargement depuis Fabric…":SIMS.length+" scénarios");
   const app=document.getElementById("app");
   if(S.view==="list") app.innerHTML=viewList();
   else if(S.view==="create") app.innerHTML=viewCreate();
   document.getElementById("modal-root").innerHTML=modalHtml();
+  const input=S.rename && document.getElementById("rename-input");
+  if(input && !input.disabled && (S.rename.focus || caret)){
+    input.focus({preventScroll:true});
+    if(S.rename.focus) input.select(); else input.setSelectionRange(caret[0],caret[1]);
+    S.rename.focus=false;
+  }
   if(S._lastRenderedView !== S.view){
     window.scrollTo(0,0);
     S._lastRenderedView = S.view;
@@ -739,7 +788,7 @@ document.addEventListener("click",function(e){
   const act=el.getAttribute("data-act"), id=el.getAttribute("data-id");
   switch(act){
     case "set-filter": S.filter=el.getAttribute("data-v"); render(); break;
-    case "new-sim": S.view="create"; S.cErrors=[]; S.cBadArrets=[]; S.cBadHorizon=false; render(); prefillLaunchDate(); break;
+    case "new-sim": S.rename=null; S.view="create"; S.cErrors=[]; S.cBadArrets=[]; S.cBadHorizon=false; render(); prefillLaunchDate(); break;
     case "toggle-cycle": {const c=el.getAttribute("data-cycle"); S.openCycles[c]=(S.openCycles[c]===false)?true:false; render(); break;}
     case "menu-toggle": S.menu=(S.menu===id?null:id); S.statusMenu=null; render(); break;
     case "menu-close": S.menu=null; render(); break;
@@ -757,6 +806,13 @@ document.addEventListener("click",function(e){
     case "confirm-ok": { if(S.pendingStatus){ setStatus(S.pendingStatus.id,S.pendingStatus.to); S.pendingStatus=null; } render(); break; }
     case "confirm-cancel": S.pendingStatus=null; render(); break;
     case "noop": break;
+    case "rename-start": {
+      const sim=SIMS.find(s=>s.id===id);
+      if(!sim || (S.rename && S.rename.busy)) break;
+      S.rename={id:id,value:sim.name,busy:false,focus:true}; S.menu=null; S.statusMenu=null; render(); break;
+    }
+    case "rename-save": saveName(); break;
+    case "rename-cancel": S.rename=null; render(); break;
     case "download-excel": downloadExcel(id); break;
     case "retain": retain(id); S.menu=null; render(); break;
     case "delete": S.menu=null; S.pendingDelete={id:id,busy:false}; render(); break;
@@ -788,6 +844,14 @@ document.addEventListener("click",function(e){
     }
     case "launch": launch(); break;
   }
+});
+document.addEventListener("input",function(e){
+  if(S.rename && e.target.id==="rename-input") S.rename.value=e.target.value;
+});
+document.addEventListener("keydown",function(e){
+  if(!S.rename || S.rename.busy || e.target.id!=="rename-input" || e.isComposing) return;
+  if(e.key==="Enter"){ e.preventDefault(); saveName(); }
+  else if(e.key==="Escape"){ S.rename=null; render(); }
 });
 document.addEventListener("change",function(e){
   if(S.view==="create" && S.cErrors && S.cErrors.length && e.target.matches && e.target.matches('input[type="date"]')){

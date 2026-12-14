@@ -394,6 +394,7 @@ def audit(action, cible, statut, **details):
 AUDITED_ROUTES = [
     ("POST", re.compile(r"/api/run-simulation"), "LANCEMENT"),
     ("POST", re.compile(r"/api/simulations/([^/]+)/status"), "CHANGEMENT_STATUT"),
+    ("POST", re.compile(r"/api/simulations/([^/]+)/name"), "RENOMMAGE"),
     ("DELETE", re.compile(r"/api/simulations/([^/]+)"), "SUPPRESSION"),
     ("GET", re.compile(r"/api/simulations/([^/]+)/excel"), "TELECHARGEMENT_EXCEL"),
 ]
@@ -418,6 +419,9 @@ def audit_actions(response):
         elif action == "CHANGEMENT_STATUT":
             params = request.get_json(silent=True) or {}
             details["nouveau_statut"] = params.get("status") if isinstance(params, dict) else None
+        elif action == "RENOMMAGE":
+            params = request.get_json(silent=True) or {}
+            details["nouveau_nom"] = str(params.get("name"))[:200] if isinstance(params, dict) else None
         if response.status_code >= 400 and isinstance(body, dict) and body.get("message"):
             details["message"] = str(body["message"])[:300]
         audit(action, cible, response.status_code, **details)
@@ -625,6 +629,42 @@ def update_simulation_status(sim_id):
             "success": False,
             "message": internal_error("le changement de statut")
         }), 500
+
+
+@app.route("/api/simulations/<sim_id>/name", methods=["POST"])
+def rename_simulation(sim_id):
+    """Persiste le nouveau nom d'un scénario (colonne DESC_SIM de la table Simulation)."""
+    try:
+        if not re.fullmatch(r"SIM\d+", sim_id):
+            return jsonify({"success": False, "message": "ID de simulation invalide."}), 400
+
+        data = request.get_json(silent=True)
+        name = data.get("name") if isinstance(data, dict) else None
+        name = name.strip() if isinstance(name, str) else ""
+        errors = check_choice_parameters({"SIM_DESC": name})      # mêmes règles qu'au lancement
+        if errors:
+            return jsonify({"success": False, "message": errors[0]}), 400
+
+        try:
+            table = open_simulation_table()
+            columns = {f.name.lower(): f.name for f in table.schema().fields}
+            # new_values : le nom est passé comme valeur et non comme SQL (les apostrophes sont permises)
+            metrics = table.update(
+                predicate=f"{columns.get('id_sim', 'ID_SIM')} = '{sim_id}'",
+                new_values={columns.get("desc_sim", "DESC_SIM"): name}
+            )
+        finally:
+            invalidate_simulations_cache()
+
+        if (metrics or {}).get("num_updated_rows") == 0:
+            return jsonify({"success": False, "message": "Scénario introuvable : rechargez la page."}), 404
+
+        return jsonify({"success": True, "name": name})
+
+    except SignInRequired:
+        raise                  # -> 401 : la page part se reconnecter
+    except Exception:
+        return jsonify({"success": False, "message": internal_error("le renommage")}), 500
 
 
 ONELAKE = "https://onelake.dfs.fabric.microsoft.com"

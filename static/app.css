@@ -163,6 +163,9 @@ label.fld .lbl,.lbl{display:block;margin-bottom:6px;font-size:11px;text-transfor
 .rowline:hover{background:var(--row-hover)}
 .rowline.ret{background:rgba(var(--emerald-rgb),.05)}
 .rowline .name{font-weight:500;color:var(--title);display:flex;align-items:center;gap:8px}
+.rename-btn{padding:3px;opacity:.6}
+.rowline:hover .rename-btn,.rename-btn:focus-visible{opacity:1}
+.rename-input{flex:1;min-width:0;max-width:460px;font:inherit}
 .badges{margin-top:6px;display:flex;flex-wrap:wrap;gap:6px}
 .txt-amber{color:var(--amberT)}.txt-emerald{color:var(--emeraldT)}.txt-red{color:var(--redT)}.txt-muted{color:var(--muted)}.txt-sky{color:var(--skyT)}
 .linkbtn{flex:1;text-align:left;background:none;border:none;color:inherit;padding:0}

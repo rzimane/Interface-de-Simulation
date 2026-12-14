@@ -132,6 +132,7 @@ Backend coverage is 98%. The lines not run are the fallback for old `deltalake` 
 | GET | `/auth/logout` | Forgets this user's session and tokens, then signs out of Microsoft |
 | GET | `/api/simulations` | Lists scenarios from the `Simulation` table |
 | POST | `/api/simulations/<sim_id>/status` | Updates a scenario's status (`brouillon`, `encours`, `valide`, `archive`) |
+| POST | `/api/simulations/<sim_id>/name` | Renames a scenario (`DESC_SIM` column; 1 to 200 characters) |
 | DELETE | `/api/simulations/<sim_id>` | Deletes a scenario from every result table, its Excel file, then its `Simulation` row (refused while a job runs) |
 | GET | `/api/today` | Today's date from the server clock (`APP_TIMEZONE`, default UTC) |
 | GET | `/api/me` | The signed-in user's name from Entra ID, and their account (the name is shown as "Utilisateur" in the form) |

@@ -148,8 +148,8 @@ class FakeSimulationTable:
     def to_pyarrow_table(self, columns=None, filters=None):
         return FakeArrowTable(self.rows)
 
-    def update(self, predicate, updates):
-        self.updates.append((predicate, updates))
+    def update(self, predicate, updates=None, new_values=None):
+        self.updates.append((predicate, updates or new_values))
 
     def delete(self, predicate):
         self.deletes.append(predicate)

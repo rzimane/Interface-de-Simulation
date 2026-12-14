@@ -126,6 +126,27 @@ def test_list_error_returns_500(client, app, monkeypatch):
     assert r.status_code == 500 and "réf. " in message and "lakehouse down" not in message
 
 
+# --- rename ---------------------------------------------------------------------------------------
+def test_rename_writes_and_clears_cache(client, table):
+    client.get("/api/simulations")
+    r = client.post("/api/simulations/SIM1/name", json={"name": "  Plan d'été  "})
+    assert r.get_json() == {"success": True, "name": "Plan d'été"}
+    assert table.updates == [("ID_SIM = 'SIM1'", {"DESC_SIM": "Plan d'été"})]
+    client.get("/api/simulations")
+    assert table.opened == 3
+
+
+@pytest.mark.parametrize("body", [{"name": "   "}, {"name": "x" * 201}, {"name": "a\nb"}, {"name": 5}, {}, None, []])
+def test_rename_rejects_bad_name(client, table, body):
+    r = client.post("/api/simulations/SIM1/name", json=body)
+    assert r.status_code == 400 and table.updates == []
+
+
+def test_rename_rejects_bad_id(client, table):
+    r = client.post("/api/simulations/SIM1'x/name", json={"name": "Plan"})
+    assert r.status_code == 400 and table.updates == []
+
+
 # --- status ---------------------------------------------------------------------------------------
 def test_status_update_writes_and_clears_cache(client, table):
     client.get("/api/simulations")
