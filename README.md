@@ -51,6 +51,8 @@ FLASK_PORT=5000
 FABRIC_TENANT_ID=<tenant id>
 FABRIC_WORKSPACE_ID=<workspace id>
 FABRIC_NOTEBOOK_ID=<simulation notebook id>
+# Optional: notebook that copies a renamed scenario's name/status into its Excel file in OneLake
+FABRIC_SYNC_NOTEBOOK_ID=
 FABRIC_LAKEHOUSE_ID=<Planning_Lakehouse id>
 
 # Optional: path of the Simulation table inside the lakehouse.

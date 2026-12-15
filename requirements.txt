@@ -6,3 +6,4 @@ deltalake>=1.6        # lecture/écriture de la table Simulation dans OneLake (1
 pyarrow>=15           # to_pyarrow_table() / to_pylist()
 tzdata                # fuseaux horaires (CREDATE en UTC) sous Windows
 gunicorn
+openpyxl>=3.1         # nom et statut à jour dans l'Excel téléchargé

@@ -3,7 +3,10 @@ import threading
 import time
 from datetime import datetime
 
+import io
+
 import pytest
+from openpyxl import Workbook, load_workbook
 
 from conftest import FakeMsal, FakeResponse, FakeSimulationTable
 
@@ -304,15 +307,32 @@ def test_excel_folder_missing(client, app, monkeypatch):
 
 
 def test_excel_download(client, app, monkeypatch):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Simulation"
+    sheet.append(["ID_SIM", "DESC_SIM", "USER", "Statut"])
+    sheet.append(["SIM4", "ancien nom", "u", "Lancé"])
+    other = book.create_sheet("res_echecs_matiere")
+    other.append(["ID_SIM", "Statut_final"])
+    other.append(["SIM4", "ECHOUE"])
+    source = io.BytesIO()
+    book.save(source)
+    table = FakeSimulationTable([{"ID_SIM": "SIM4", "DESC_SIM": "=nouveau", "Statut": "Validé"}])
+    monkeypatch.setattr(app, "open_simulation_table", lambda: table)
     seen = []
 
     def fake_get(url, headers=None, stream=None, timeout=None):
         seen.append(url)
-        return FakeResponse(200, content=b"PK-excel-bytes")
+        return FakeResponse(200, content=source.getvalue())
 
     monkeypatch.setattr(app.requests, "get", fake_get)
     r = client.get("/api/simulations/SIM4/excel")
-    assert r.status_code == 200 and r.data == b"PK-excel-bytes"
+    assert r.status_code == 200
+    result = load_workbook(io.BytesIO(r.data))
+    assert result.sheetnames == ["Simulation", "res_echecs_matiere"]
+    assert [c.value for c in result["Simulation"][2]] == ["SIM4", "=nouveau", "u", "Validé"]
+    assert result["Simulation"]["B2"].data_type == "s"
+    assert [c.value for c in result["res_echecs_matiere"][2]] == ["SIM4", "ECHOUE"]
     assert 'filename="simulation_SIM4.xlsx"' in r.headers["Content-Disposition"]
     assert seen[0].endswith("/ws-test/lh-test/Files/simulation_excel/simulation_SIM4.xlsx")
 
@@ -414,3 +434,37 @@ def test_test_fabric_error(client, app, monkeypatch):
     monkeypatch.setattr(app.requests, "get", lambda *a, **k: FakeResponse(401, text="unauthorized"))
     r = client.get("/api/test-fabric")
     assert r.status_code == 401 and not r.get_json()["success"]
+
+# --- synchronisation de l'Excel dans OneLake ----------------------------------------------------------
+def test_rename_and_status_trigger_excel_sync(client, app, table, monkeypatch):
+    calls = []
+
+    class Accepted:
+        status_code = 202
+
+    def fake_post(url, **kwargs):
+        calls.append((url, kwargs["json"]))
+        return Accepted()
+
+    monkeypatch.setattr(app, "SYNC_NOTEBOOK_ID", "SYNC1")
+    monkeypatch.setattr(app.requests, "post", fake_post)
+    assert client.post("/api/simulations/SIM1/name", json={"name": "Plan"}).status_code == 200
+    assert client.post("/api/simulations/SIM1/status", json={"status": "valide"}).status_code == 200
+    assert len(calls) == 2
+    assert all("/notebooks/SYNC1/jobs/execute/instances" in url for url, _ in calls)
+    assert all(body == {"parameters": [{"name": "SIM_ID", "value": "SIM1", "type": "Text"}]} for _, body in calls)
+
+
+def test_excel_sync_failure_does_not_fail_the_change(client, app, table, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("fabric down")
+
+    monkeypatch.setattr(app, "SYNC_NOTEBOOK_ID", "SYNC1")
+    monkeypatch.setattr(app.requests, "post", boom)
+    r = client.post("/api/simulations/SIM1/name", json={"name": "Plan"})
+    assert r.status_code == 200 and r.get_json()["success"] is True
+
+
+def test_no_excel_sync_without_notebook_id(client, app, table, monkeypatch):
+    monkeypatch.setattr(app, "SYNC_NOTEBOOK_ID", None)
+    assert client.post("/api/simulations/SIM1/name", json={"name": "Plan"}).status_code == 200   # requests.post would fail the test

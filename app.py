@@ -1,4 +1,4 @@
-from flask import Flask, render_template, jsonify, request, Response, stream_with_context, redirect, session, g
+from flask import Flask, render_template, jsonify, request, Response, redirect, session, g
 from dotenv import load_dotenv
 import msal
 import requests
@@ -16,6 +16,8 @@ from urllib.parse import urlparse, urlencode
 
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+from excel_sync import sync_workbook
+
 load_dotenv()
 
 app = Flask(__name__)
@@ -29,6 +31,8 @@ if not os.getenv("FLASK_SECRET_KEY"):
 TENANT_ID = os.getenv("FABRIC_TENANT_ID")
 WORKSPACE_ID = os.getenv("FABRIC_WORKSPACE_ID")
 NOTEBOOK_ID = os.getenv("FABRIC_NOTEBOOK_ID")
+# Optionnel : notebook qui reporte nom et statut dans l'Excel stocké dans OneLake (sync_excel_scenarios)
+SYNC_NOTEBOOK_ID = os.getenv("FABRIC_SYNC_NOTEBOOK_ID")
 LAKEHOUSE_ID = os.getenv("FABRIC_LAKEHOUSE_ID")  # Planning_Lakehouse
 # Chemin de la table Simulation dans le lakehouse (selon lakehouse avec ou sans schémas)
 SIMULATION_TABLE_PATH = os.getenv("FABRIC_SIMULATION_TABLE_PATH")
@@ -599,6 +603,25 @@ def list_simulations():
         }), 500
 
 
+def trigger_excel_sync(sim_id):
+    """Lance (sans attendre) le notebook qui met à jour l'Excel du scénario dans OneLake.
+    Facultatif et sans effet sur la réponse : la table est déjà à jour, et le téléchargement depuis
+    l'application corrige l'Excel de toute façon. En cas d'échec, on le journalise seulement."""
+    if not SYNC_NOTEBOOK_ID:
+        return
+    try:
+        response = requests.post(
+            f"{FABRIC_API}/workspaces/{WORKSPACE_ID}/notebooks/{SYNC_NOTEBOOK_ID}/jobs/execute/instances?beta=false",
+            headers={"Authorization": "Bearer " + get_token(FABRIC_SCOPE), "Content-Type": "application/json"},
+            json={"parameters": [{"name": "SIM_ID", "value": sim_id, "type": "Text"}]},
+            timeout=15,
+        )
+        if response.status_code != 202:
+            app.logger.warning("Synchronisation Excel de %s refusée par Fabric (HTTP %s).", sim_id, response.status_code)
+    except Exception:
+        log_error("la synchronisation de l'Excel")
+
+
 @app.route("/api/simulations/<sim_id>/status", methods=["POST"])
 def update_simulation_status(sim_id):
     """Persiste le changement de statut d'un scénario dans la table Simulation."""
@@ -620,6 +643,7 @@ def update_simulation_status(sim_id):
         finally:
             invalidate_simulations_cache()
 
+        trigger_excel_sync(sim_id)
         return jsonify({"success": True})
 
     except SignInRequired:
@@ -659,6 +683,7 @@ def rename_simulation(sim_id):
         if (metrics or {}).get("num_updated_rows") == 0:
             return jsonify({"success": False, "message": "Scénario introuvable : rechargez la page."}), 404
 
+        trigger_excel_sync(sim_id)
         return jsonify({"success": True, "name": name})
 
     except SignInRequired:
@@ -921,8 +946,19 @@ def download_simulation_excel(sim_id):
             return jsonify({"success": False,
                             "message": f"OneLake {upstream.status_code} : {detail}"}), 502
 
+        content = b"".join(upstream.iter_content(chunk_size=65536))
+        upstream.close()
+
+        # Lecture directe de la table (pas le cache) : nom et statut du moment
+        rows = ({str(k).lower(): v for k, v in r.items()}
+                for r in open_simulation_table().to_pyarrow_table().to_pylist())
+        row = next((r for r in rows if r.get("id_sim") == sim_id), None)
+        if row is not None:
+            content = sync_workbook(content, sim_id, row.get("desc_sim") or sim_id,
+                                    row.get("statut") or "Lancé")
+
         return Response(
-            stream_with_context(upstream.iter_content(chunk_size=65536)),
+            content,
             mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
